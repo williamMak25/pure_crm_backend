@@ -73,6 +73,20 @@ def requires_permission(
     return guard
 
 
+def is_company_super_admin(user: m.User, business_id: UUID | None) -> bool:
+    """Super admin account, or the locked Super Admin role in that company."""
+    role = user.role_in(business_id)
+    return user.is_superuser or bool(role and role.is_system)
+
+
+def requires_company_super_admin(connection: ASGIConnection[Any, m.User, Token, Any], _: BaseRouteHandler) -> None:
+    """Only the Super Admin of the company in the switcher (e.g. managing pipeline stages)."""
+    user = connection.user
+    company = member_company(user, connection.headers.get(COMPANY_HEADER))
+    if not is_company_super_admin(user, company.id if company else None):
+        raise PermissionDeniedException(detail="Only a Super Admin can do this")
+
+
 auth = JWTCookieAuth[m.User](
     retrieve_user_handler=current_user_from_token,
     token_secret=settings.app.SECRET_KEY,

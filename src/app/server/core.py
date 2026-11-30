@@ -24,6 +24,7 @@ from app.domain.crm.controllers import (
     PipelineController,
     UniversityController,
 )
+from app.domain.files.controllers import FileController
 from app.domain.organization.controllers import BusinessController
 from app.domain.organization.scope import provide_company
 from app.domain.projects.controllers import ProjectController
@@ -41,10 +42,11 @@ class ApplicationCore(InitPluginProtocol, CLIPluginProtocol):
     """Configures the Litestar app. Add each new domain controller to `api_router` below."""
 
     def on_cli_init(self, cli: Group) -> None:
-        from app.cli.commands import seed_command, users_group
+        from app.cli.commands import seed_command, storage_group, users_group
 
         cli.add_command(seed_command)
         cli.add_command(users_group)
+        cli.add_command(storage_group)
 
     def on_app_init(self, app_config: AppConfig) -> AppConfig:
         settings = get_settings()
@@ -73,6 +75,7 @@ class ApplicationCore(InitPluginProtocol, CLIPluginProtocol):
                 PipelineController,
                 ProjectController,
                 SettingsController,
+                FileController,
             ],
         )
         app_config.route_handlers.extend([SystemController, api_router])

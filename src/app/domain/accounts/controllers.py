@@ -16,7 +16,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import models as m
 from app.domain.accounts.deps import provide_refresh_token_service, provide_users_service
-from app.domain.accounts.guards import ACCESS_COOKIE_NAME, REFRESH_COOKIE_NAME, REFRESH_COOKIE_PATH, auth
+from app.domain.accounts.guards import (
+    ACCESS_COOKIE_NAME,
+    REFRESH_COOKIE_NAME,
+    REFRESH_COOKIE_PATH,
+    auth,
+    is_company_super_admin,
+)
 from app.domain.accounts.schemas import CurrentUser, LoginRequest
 from app.domain.accounts.services import RefreshTokenService, UserService
 from app.domain.organization.scope import COMPANY_HEADER, find_company, member_company
@@ -47,6 +53,7 @@ def to_current_user(user: m.User, company: m.Business | None) -> CurrentUser:
         phones=list(user.phones or []),
         is_superuser=user.is_superuser,
         permissions=permissions,
+        is_company_super_admin=is_company_super_admin(user, business_id),
     )
 
 

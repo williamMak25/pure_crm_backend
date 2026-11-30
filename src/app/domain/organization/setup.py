@@ -29,7 +29,7 @@ ROLES: dict[str, tuple[str, dict[str, tuple[str, ...]]]] = {
         "Manage teams and approve requests.",
         {
             "overview": ("read",),
-            "crm": ("create", "read", "update"),
+            "crm": ("create", "read", "update", "delete"),
             "projects": ("create", "read", "update", "delete"),
             "sales": ("create", "read", "update", "approve"),
             "invoices": ("read", "approve"),
@@ -64,6 +64,10 @@ ROLES: dict[str, tuple[str, dict[str, tuple[str, ...]]]] = {
             "sales": ("create", "read", "update"),
             "invoices": ("create", "read"),
         },
+    ),
+    "Consultant": (
+        "Views leads, the pipeline and follow-ups without changing them.",
+        {"overview": ("read",), "crm": ("read",)},
     ),
 }
 SYSTEM_ROLE = "Super Admin"

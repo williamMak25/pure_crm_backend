@@ -122,3 +122,98 @@ async def _create_user(
 )
 def create_user(email: str, name: str, password: str, role_name: str, business_slugs: tuple[str, ...]) -> None:
     _run(_create_user, email, name, password, role_name, business_slugs)
+
+
+@click.group(name="storage", invoke_without_command=False, help="Manage the file store.")
+def storage_group() -> None: ...
+
+
+def _garage_init(admin_url: str, token: str, access_key: str, secret_key: str, bucket: str, capacity_gb: int) -> None:
+    """Make a fresh Garage node usable: give it storage, import the API's key, create the bucket. Safe to rerun."""
+    import logging
+    import time
+
+    import httpx
+
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    client = httpx.Client(base_url=admin_url.rstrip("/"), headers={"Authorization": f"Bearer {token}"}, timeout=10)
+    for attempt in range(30):  # the container may still be starting
+        try:
+            status = client.get("/v2/GetClusterStatus").raise_for_status().json()
+            break
+        except httpx.HTTPError:
+            if attempt == 29:
+                raise
+            time.sleep(1)
+
+    layout = client.get("/v2/GetClusterLayout").raise_for_status().json()
+    if not layout["roles"]:
+        node = status["nodes"][0]["id"]
+        client.post(
+            "/v2/UpdateClusterLayout",
+            json={"roles": [{"id": node, "zone": "dc1", "capacity": capacity_gb * 1_000_000_000, "tags": []}]},
+        ).raise_for_status()
+        client.post("/v2/ApplyClusterLayout", json={"version": layout["version"] + 1}).raise_for_status()
+        click.echo(f"Storage: gave this node {capacity_gb} GB")
+
+    key = client.get("/v2/GetKeyInfo", params={"id": access_key})
+    if key.status_code == 404:
+        client.post(
+            "/v2/ImportKey", json={"accessKeyId": access_key, "secretAccessKey": secret_key, "name": "pure-erp-api"}
+        ).raise_for_status()
+        click.echo("Storage: imported the API key")
+    else:
+        key.raise_for_status()
+
+    found = client.get("/v2/GetBucketInfo", params={"globalAlias": bucket})
+    if found.status_code == 404:
+        found = client.post("/v2/CreateBucket", json={"globalAlias": bucket})
+        click.echo(f"Storage: created bucket {bucket}")
+    bucket_id = found.raise_for_status().json()["id"]
+    client.post(
+        "/v2/AllowBucketKey",
+        json={
+            "bucketId": bucket_id,
+            "accessKeyId": access_key,
+            "permissions": {"read": True, "write": True, "owner": True},
+        },
+    ).raise_for_status()
+    click.echo(f"Storage: bucket {bucket} is ready")
+
+
+@storage_group.command(
+    name="init", help="Set up the Garage container (key and bucket). Skipped without STORAGE_ADMIN_URL."
+)
+def storage_init() -> None:
+    from app.lib.settings import get_settings
+
+    settings = get_settings().storage
+    if settings.BACKEND != "s3" or not settings.ADMIN_URL:
+        click.echo("Storage: no STORAGE_ADMIN_URL, nothing to set up (managed buckets are created in their console)")
+        return
+    if not (settings.ACCESS_KEY and settings.SECRET_KEY and settings.ADMIN_TOKEN):
+        msg = "Set STORAGE_ACCESS_KEY, STORAGE_SECRET_KEY and STORAGE_ADMIN_TOKEN"
+        raise click.UsageError(msg)
+    _garage_init(
+        settings.ADMIN_URL,
+        settings.ADMIN_TOKEN,
+        settings.ACCESS_KEY,
+        settings.SECRET_KEY,
+        settings.BUCKET,
+        settings.CAPACITY_GB,
+    )
+
+
+async def _sweep(session: AsyncSession) -> None:
+    from app.domain.files.service import sweep
+
+    result = await sweep(session)
+    click.echo(
+        f"Storage sweep: {result['unfinished']} unfinished uploads, {result['detached']} files of deleted records, "
+        f"{result['objects_deleted']} stored objects removed"
+    )
+
+
+@storage_group.command(name="sweep", help="Remove unfinished uploads and files whose record was deleted.")
+def storage_sweep() -> None:
+    _run(_sweep)

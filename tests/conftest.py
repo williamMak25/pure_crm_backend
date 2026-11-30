@@ -18,6 +18,9 @@ os.environ["DATABASE_URL"] = _dev_url.set(database=TEST_DB).render_as_string(hid
 os.environ["DATABASE_POOL_DISABLED"] = "true"
 os.environ["SECRET_KEY"] = "test-secret-key-that-is-at-least-32-bytes-long"
 os.environ["ALLOWED_CORS_ORIGINS"] = "http://localhost:5173"
+# Files go to an in-memory store; signed links are then "memory://<key>".
+os.environ["STORAGE_BACKEND"] = "memory"
+os.environ["STORAGE_MAX_UPLOAD_MB"] = "1"
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -27,6 +30,8 @@ if TYPE_CHECKING:
 
 ADMIN = ("admin@test.local", "Admin123!")
 SALES = ("sales@test.local", "Sales123!")
+MANAGER = ("manager@test.local", "Manager123!")
+CONSULTANT = ("consultant@test.local", "Consultant123!")
 
 
 async def _ensure_database() -> None:
@@ -64,6 +69,8 @@ async def database() -> AsyncIterator[None]:
     async with alchemy.get_session() as session:
         await _seed(session, ADMIN[0], ADMIN[1], "Test Admin")
         await _create_user(session, SALES[0], "Test Sales", SALES[1], "Staff", ("pure-education",))
+        await _create_user(session, MANAGER[0], "Test Manager", MANAGER[1], "Manager", ("pure-education",))
+        await _create_user(session, CONSULTANT[0], "Test Consultant", CONSULTANT[1], "Consultant", ("pure-education",))
         await session.commit()
     yield
     await engine.dispose()

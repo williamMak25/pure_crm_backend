@@ -6,7 +6,7 @@ from uuid import UUID
 
 from advanced_alchemy.base import UUIDv7AuditBase, orm_registry
 from advanced_alchemy.types import DateTimeUTC
-from sqlalchemy import BigInteger, Boolean, Column, Date, ForeignKey, Index, Integer, String, Table, Text
+from sqlalchemy import Boolean, Column, Date, ForeignKey, Index, Integer, String, Table, Text
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -106,16 +106,6 @@ class ChecklistItem(UUIDv7AuditBase):
     text: Mapped[str] = mapped_column(String(500))
     done: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     position: Mapped[int] = mapped_column(Integer, default=0)
-
-
-class TaskAttachment(UUIDv7AuditBase):
-    __tablename__ = "task_attachment"
-
-    task_id: Mapped[UUID] = mapped_column(ForeignKey("task.id", ondelete="CASCADE"), index=True)
-    uploaded_by: Mapped[UUID | None] = mapped_column(ForeignKey("user_account.id", ondelete="SET NULL"), default=None)
-    file_url: Mapped[str] = mapped_column(String(500))
-    file_name: Mapped[str] = mapped_column(String(255))
-    size_bytes: Mapped[int | None] = mapped_column(BigInteger, default=None)
 
 
 class TaskComment(UUIDv7AuditBase):

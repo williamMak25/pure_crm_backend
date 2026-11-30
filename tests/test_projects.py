@@ -153,3 +153,76 @@ async def test_boards_stay_in_their_company(client: AsyncTestClient[Litestar]) -
     assert (
         await client.post(f"/api/projects/lists/{board['lists'][0]['id']}/tasks", json={"title": "X"})
     ).status_code == 404
+
+
+async def test_rename_and_delete_boards_and_cards(client: AsyncTestClient[Litestar]) -> None:
+    await login(client, ADMIN)
+    board = await make_board(client)
+    listed = {b["id"]: b for b in (await client.get("/api/projects/boards", params={"pageSize": 100})).json()["items"]}
+    assert listed[board["id"]]["canEdit"] is True and listed[board["id"]]["canManage"] is True
+
+    renamed = await client.patch(f"/api/projects/boards/{board['id']}", json={"title": "Renamed board"})
+    assert renamed.status_code == 200 and renamed.json()["title"] == "Renamed board"
+    blank = await client.patch(f"/api/projects/boards/{board['id']}", json={"title": ""})
+    assert blank.status_code == 400
+
+    list_id = board["lists"][0]["id"]
+    card = (await client.post(f"/api/projects/lists/{list_id}/tasks", json={"title": "Throwaway"})).json()
+    await client.post(f"/api/projects/tasks/{card['id']}/checklist", json={"text": "Step"})
+    await client.post(f"/api/projects/tasks/{card['id']}/comments", json={"body": "Note"})
+    other = (await client.post(f"/api/projects/lists/{list_id}/tasks", json={"title": "Kept"})).json()
+    await client.post(f"/api/projects/boards/{board['id']}/members", json={"user": SALES[0], "access": "Member"})
+    await client.post("/api/auth/logout")
+
+    # A board Member with only Projects read/update (Staff) can edit cards but not delete them or the board.
+    await login(client, SALES)
+    assert (await client.delete(f"/api/projects/tasks/{other['id']}")).status_code == 403
+    assert (await client.delete(f"/api/projects/boards/{board['id']}")).status_code == 403
+    listed = {b["id"]: b for b in (await client.get("/api/projects/boards", params={"pageSize": 100})).json()["items"]}
+    assert listed[board["id"]]["canEdit"] is True and listed[board["id"]]["canManage"] is False
+    await client.post("/api/auth/logout")
+
+    await login(client, ADMIN)
+    assert (await client.delete(f"/api/projects/tasks/{card['id']}")).status_code == 204
+    assert (await client.get(f"/api/projects/tasks/{card['id']}")).status_code == 404
+    titles = [t["title"] for t in (await client.get(f"/api/projects/boards/{board['id']}")).json()["lists"][0]["tasks"]]
+    assert titles == ["Kept"]
+
+    assert (await client.delete(f"/api/projects/boards/{board['id']}")).status_code == 204
+    assert (await client.get(f"/api/projects/boards/{board['id']}")).status_code == 404
+    assert (await client.get(f"/api/projects/tasks/{other['id']}")).status_code == 404
+
+
+async def test_archived_cards_can_be_restored_or_deleted(client: AsyncTestClient[Litestar]) -> None:
+    await login(client, ADMIN)
+    board = await make_board(client)
+    list_id = board["lists"][1]["id"]
+    first = (await client.post(f"/api/projects/lists/{list_id}/tasks", json={"title": "First"})).json()
+    second = (await client.post(f"/api/projects/lists/{list_id}/tasks", json={"title": "Second"})).json()
+    await client.post(f"/api/projects/lists/{list_id}/tasks", json={"title": "Third"})
+    for card in (first, second):
+        assert (await client.post(f"/api/projects/tasks/{card['id']}/archive")).status_code == 204
+
+    archived = (await client.get(f"/api/projects/boards/{board['id']}/archived")).json()
+    assert [c["title"] for c in archived] == ["Second", "First"]  # most recently archived first
+    assert archived[0]["listTitle"] == board["lists"][1]["title"] and archived[0]["archivedAt"]
+    assert (await client.get(f"/api/projects/tasks/{first['id']}")).json()["archived"] is True
+
+    # Restored at the bottom of its list; the other is deleted for good.
+    assert (await client.post(f"/api/projects/tasks/{first['id']}/restore")).status_code == 204
+    assert (await client.delete(f"/api/projects/tasks/{second['id']}")).status_code == 204
+    view = (await client.get(f"/api/projects/boards/{board['id']}")).json()
+    assert [t["title"] for t in view["lists"][1]["tasks"]] == ["Third", "First"]
+    assert view["taskCount"] == 2
+    assert (await client.get(f"/api/projects/boards/{board['id']}/archived")).json() == []
+    assert (await client.get(f"/api/projects/tasks/{first['id']}")).json()["archived"] is False
+    await client.post("/api/auth/logout")
+
+    # Viewers see the archive but can't restore.
+    await login(client, ADMIN)
+    await client.post(f"/api/projects/boards/{board['id']}/members", json={"user": SALES[0], "access": "Viewer"})
+    await client.post(f"/api/projects/tasks/{first['id']}/archive")
+    await client.post("/api/auth/logout")
+    await login(client, SALES)
+    assert len((await client.get(f"/api/projects/boards/{board['id']}/archived")).json()) == 1
+    assert (await client.post(f"/api/projects/tasks/{first['id']}/restore")).status_code == 403

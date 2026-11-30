@@ -30,6 +30,10 @@ class Board(CamelizedBaseStruct):
     task_count: int
     due_date: dt.date | None
     visibility: m.Visibility
+    can_edit: bool = False
+    """Rename the board, add lists and cards, edit cards. False for Viewers ("Board Detail (For Employee)")."""
+    can_manage: bool = False
+    """Share, change member access and visibility, delete the board."""
 
 
 class BoardCreate(CamelizedBaseStruct):
@@ -118,13 +122,9 @@ class TaskList(CamelizedBaseStruct):
     tasks: list[Task]
 
 
-class BoardDetail(Board):
+class BoardDetail(Board, kw_only=True):
     lists: list[TaskList]
     members: list[BoardMember]
-    can_edit: bool
-    """Add lists and cards, edit cards. False for Viewers ("Board Detail (For Employee)")."""
-    can_manage: bool
-    """Share, change member access and visibility, delete the board."""
 
 
 class ChecklistItem(CamelizedBaseStruct):
@@ -141,6 +141,8 @@ class TaskDetail(Task):
     description: str | None
     checklist: list[ChecklistItem]
     can_edit: bool
+    archived: bool = False
+    """Hidden from the board; restore it from the board's "Archived cards"."""
 
     @classmethod
     def build(cls, t: m.Task, list_title: str, attachments: int, can_edit: bool) -> TaskDetail:
@@ -152,7 +154,15 @@ class TaskDetail(Task):
             description=t.description,
             checklist=[ChecklistItem(id=c.id, text=c.text, done=c.done) for c in t.checklist],
             can_edit=can_edit,
+            archived=t.archived_at is not None,
         )
+
+
+class ArchivedTask(Task, kw_only=True):
+    """A card in the board's "Archived cards" panel."""
+
+    list_title: str
+    archived_at: dt.datetime
 
 
 class TaskCreate(CamelizedBaseStruct):

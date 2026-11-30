@@ -137,9 +137,38 @@ class AppSettings:
 
 
 @dataclass
+class StorageSettings:
+    """Uploaded files live in an S3-compatible bucket (Garage in Docker; R2, S3, Spaces… work the same).
+
+    The API reaches the storage at `ENDPOINT`. Browsers upload and download with short-lived signed
+    links on `PUBLIC_URL`, where the frontend's nginx (or the Vite dev server) forwards `/<BUCKET>/` to
+    the storage, so files come from the app's own origin and no CORS setup is needed.
+    """
+
+    BACKEND: str = field(default_factory=get_env("STORAGE_BACKEND", "s3"))
+    """`s3`, or `memory` for the tests."""
+    ENDPOINT: str = field(default_factory=get_env("STORAGE_ENDPOINT", "http://localhost:3900"))
+    """S3 API address as the API sees it, e.g. http://storage:3900 inside Docker."""
+    PUBLIC_URL: str = field(default_factory=get_env("STORAGE_PUBLIC_URL", "http://localhost:5173"))
+    """The app's address as users open it (scheme + host). Signed links point here."""
+    BUCKET: str = field(default_factory=get_env("STORAGE_BUCKET", "pure-erp-files"))
+    REGION: str = field(default_factory=get_env("STORAGE_REGION", "garage"))
+    ACCESS_KEY: str = field(default_factory=get_env("STORAGE_ACCESS_KEY", ""))
+    SECRET_KEY: str = field(default_factory=get_env("STORAGE_SECRET_KEY", ""))
+    MAX_UPLOAD_MB: int = field(default_factory=get_env("STORAGE_MAX_UPLOAD_MB", 25))
+    """Largest file users can upload."""
+    ADMIN_URL: str = field(default_factory=get_env("STORAGE_ADMIN_URL", ""))
+    """Garage admin API (http://storage:3903). When set, `app storage init` creates the key and bucket."""
+    ADMIN_TOKEN: str = field(default_factory=get_env("STORAGE_ADMIN_TOKEN", ""))
+    CAPACITY_GB: int = field(default_factory=get_env("STORAGE_CAPACITY_GB", 100))
+    """Disk space Garage may plan for on this server."""
+
+
+@dataclass
 class Settings:
     app: AppSettings = field(default_factory=AppSettings)
     db: DatabaseSettings = field(default_factory=DatabaseSettings)
+    storage: StorageSettings = field(default_factory=StorageSettings)
 
     @classmethod
     def from_env(cls, dotenv_filename: str = ".env") -> Settings:

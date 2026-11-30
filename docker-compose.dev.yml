@@ -4,6 +4,8 @@
 #   docker compose -f docker-compose.dev.yml exec api pytest  run the tests
 #   docker compose -f docker-compose.dev.yml down             stop (add -v to wipe the database)
 #
+#   docker compose -f docker-compose.dev.yml exec api app storage sweep   clean up unused files
+#
 # Differences from docker-compose.yml: the `dev` image (has pytest/ruff), ./src and ./tests
 # are mounted, and the API restarts when you save a file. Same database volume as prod.
 
@@ -27,6 +29,21 @@ services:
       retries: 30
     restart: unless-stopped
 
+  # File store (S3-compatible). Not reachable from outside: the API talks to it on this network and
+  # the frontend's nginx forwards /<bucket>/ to it, so browsers get files from the app's own address.
+  storage:
+    image: dxflrs/garage:v2.1.0
+    environment:
+      GARAGE_RPC_SECRET: ${GARAGE_RPC_SECRET:?set GARAGE_RPC_SECRET in .env}
+      GARAGE_ADMIN_TOKEN: ${STORAGE_ADMIN_TOKEN:?set STORAGE_ADMIN_TOKEN in .env}
+    volumes:
+      - ./docker/garage.toml:/etc/garage.toml:ro
+      - garage_meta:/var/lib/garage/meta
+      - garage_data:/var/lib/garage/data
+    ports:
+      - "127.0.0.1:${STORAGE_HOST_PORT:-3900}:3900"   # for the Vite dev server's /<bucket>/ proxy
+    restart: unless-stopped
+
   # Applies migrations, then seeds the company, businesses, roles, pipeline stages and
   # (when SEED_ADMIN_EMAIL/SEED_ADMIN_PASSWORD are set in .env) the first admin. Safe to rerun.
   migrate:
@@ -34,16 +51,20 @@ services:
     build:
       context: .
       target: dev
-    command: ["sh", "-c", "app database upgrade --no-prompt && app seed"]
+    command: ["sh", "-c", "app database upgrade --no-prompt && app storage init && app seed"]
     env_file: .env
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-pure}:${POSTGRES_PASSWORD:-pure}@db:5432/${POSTGRES_DB:-pure_erp}
       DATABASE_POOL_DISABLED: "true"
+      STORAGE_ENDPOINT: http://storage:3900
+      STORAGE_ADMIN_URL: http://storage:3903
     volumes:
       - ./src:/app/src
     depends_on:
       db:
         condition: service_healthy
+      storage:
+        condition: service_started
     restart: "no"
 
   api:
@@ -56,6 +77,7 @@ services:
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-pure}:${POSTGRES_PASSWORD:-pure}@db:5432/${POSTGRES_DB:-pure_erp}
       LITESTAR_DEBUG: "true"
+      STORAGE_ENDPOINT: http://storage:3900
     ports:
       - "${API_HOST_PORT:-8100}:8000"
     volumes:
@@ -70,3 +92,5 @@ services:
 
 volumes:
   pg_data:
+  garage_meta:
+  garage_data:

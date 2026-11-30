@@ -6,7 +6,7 @@ from uuid import UUID
 
 from advanced_alchemy.base import UUIDv7AuditBase, orm_registry
 from advanced_alchemy.types import DateTimeUTC
-from sqlalchemy import Boolean, ForeignKey, String, Text, UniqueConstraint
+from sqlalchemy import Boolean, ForeignKey, Index, String, Text, UniqueConstraint
 from sqlalchemy.dialects.postgresql import ARRAY, CITEXT, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -156,9 +156,14 @@ class RefreshToken(UUIDv7AuditBase):
 
 
 class ActivityLog(UUIDv7AuditBase):
-    """Feeds the dashboard's Recent Activities and audit history."""
+    """Feeds the dashboard's Recent Activities and audit history.
+
+    Pipeline cards write one row per changed field (`entity_type="deal"`, `action="update"`,
+    `data={"field", "label", "from", "to"}`). Rows are written by the system only: no endpoint edits or deletes them.
+    """
 
     __tablename__ = "activity_log"
+    __table_args__ = (Index("ix_activity_log_entity", "entity_type", "entity_id", "created_at"),)
 
     business_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("business.id", ondelete="CASCADE"), index=True, default=None

@@ -18,6 +18,7 @@ from app.domain.accounts.guards import requires_permission
 from app.domain.accounts.schemas import UserSummary
 from app.domain.organization.scope import ListQuery, company_members, provide_list_query
 from app.domain.projects.schemas import (
+    ArchivedTask,
     Board,
     BoardCreate,
     BoardDetail,
@@ -109,9 +110,24 @@ class ProjectController(Controller):
         rows = await session.execute(
             statement.order_by(m.Board.created_at.desc()).limit(list_query.page_size).offset(list_query.offset)
         )
+        found = list(rows.unique())
+        # The user's own membership of each listed board, for the board menu (rename / delete).
+        ids = [board.id for board, *_ in found]
+        mine = {
+            member.board_id: member
+            for member in await session.scalars(
+                select(m.BoardMember).where(m.BoardMember.board_id.in_(ids), m.BoardMember.user_id == current_user.id)
+            )
+        }
         items = [
-            _board(board, task_count=task_count, due=due, status=m.BoardStatus(row_status))
-            for board, task_count, due, row_status in rows.unique()
+            _board(
+                board,
+                task_count=task_count,
+                due=due,
+                status=m.BoardStatus(row_status),
+                access=access_for(current_user, board, mine.get(board.id)),
+            )
+            for board, task_count, due, row_status in found
         ]
         return Paginated(items=items, total=count or 0, page=list_query.page, page_size=list_query.page_size)
 
@@ -131,10 +147,12 @@ class ProjectController(Controller):
         )
         board.business = business
         board = await boards_service.create(board)
-        session.add(m.BoardMember(board_id=board.id, user_id=current_user.id, access=m.BoardAccess.ADMIN))
+        member = m.BoardMember(board_id=board.id, user_id=current_user.id, access=m.BoardAccess.ADMIN)
+        session.add(member)
         session.add_all(m.TaskList(board_id=board.id, title=t, position=i) for i, t in enumerate(DEFAULT_LISTS))
         await session.flush()
-        return _board(board, task_count=0, due=board.due_date, status=m.BoardStatus.PLANNING)
+        access = access_for(current_user, board, member)
+        return _board(board, task_count=0, due=board.due_date, status=m.BoardStatus.PLANNING, access=access)
 
     @get("/boards/{board_id:uuid}", operation_id="GetBoard", guards=[can_read])
     async def get_board(
@@ -441,6 +459,74 @@ class ProjectController(Controller):
         task.archived_at = datetime.now(UTC)
         await tasks_service.update(task)
 
+    @post(
+        "/tasks/{task_id:uuid}/restore",
+        operation_id="RestoreTask",
+        guards=[can_update],
+        status_code=HTTP_204_NO_CONTENT,
+    )
+    async def restore_task(
+        self,
+        boards_service: NamedDependency[BoardService],
+        tasks_service: NamedDependency[TaskService],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        task_id: FromPath[UUID],
+    ) -> None:
+        """Put an archived card back, at the bottom of the list it was in."""
+        task, access = await _visible_task(boards_service, tasks_service, current_user, company, task_id)
+        require(access.can_edit, READ_ONLY)
+        if task.archived_at is None:
+            return
+        task.position = await _bottom(tasks_service, task.list_id)
+        task.archived_at = None
+        await tasks_service.update(task)
+
+    @get("/boards/{board_id:uuid}/archived", operation_id="ListArchivedTasks", guards=[can_read])
+    async def list_archived(
+        self,
+        boards_service: NamedDependency[BoardService],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        board_id: FromPath[UUID],
+    ) -> list[ArchivedTask]:
+        """The board's archived cards, most recently archived first."""
+        access = await load_access(boards_service, current_user, board_id, company)
+        session = boards_service.repository.session
+        rows = (
+            await session.execute(
+                select(m.Task, m.TaskList.title)
+                .join(m.TaskList, m.TaskList.id == m.Task.list_id)
+                .where(m.Task.board_id == access.board.id, m.Task.archived_at.is_not(None))
+                .order_by(m.Task.archived_at.desc())
+            )
+        ).unique()
+        found = list(rows)
+        counts = await _attachment_counts(session, [t.id for t, _ in found])
+        return [
+            ArchivedTask(
+                **{f: getattr(base, f) for f in Task.__struct_fields__},
+                list_title=list_title,
+                archived_at=task.archived_at,  # type: ignore[arg-type]
+            )
+            for task, list_title in found
+            for base in (Task.from_model(task, counts.get(task.id, 0)),)
+        ]
+
+    @delete("/tasks/{task_id:uuid}", operation_id="DeleteTask", guards=[can_delete])
+    async def delete_task(
+        self,
+        boards_service: NamedDependency[BoardService],
+        tasks_service: NamedDependency[TaskService],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        task_id: FromPath[UUID],
+    ) -> None:
+        """Delete a card for good, with its checklist, comments and attachments. (Archive only hides it.)"""
+        task, access = await _visible_task(boards_service, tasks_service, current_user, company, task_id)
+        require(access.can_edit, READ_ONLY)
+        await tasks_service.delete(task.id)
+
     # ---------- checklist ----------
     @post("/tasks/{task_id:uuid}/checklist", operation_id="AddChecklistItem", guards=[can_update])
     async def add_checklist_item(
@@ -577,7 +663,9 @@ def _status(total: int, done: int) -> m.BoardStatus:
     return m.BoardStatus.IN_PROGRESS if done else m.BoardStatus.PLANNING
 
 
-def _board(board: m.Board, *, task_count: int, due: Any, status: m.BoardStatus) -> Board:
+def _board(
+    board: m.Board, *, task_count: int, due: Any, status: m.BoardStatus, access: BoardAccess | None = None
+) -> Board:
     return Board(
         id=board.id,
         business=board.business.name,
@@ -587,6 +675,8 @@ def _board(board: m.Board, *, task_count: int, due: Any, status: m.BoardStatus) 
         task_count=task_count,
         due_date=due,
         visibility=board.visibility,
+        can_edit=access.can_edit if access else False,
+        can_manage=access.can_manage if access else False,
     )
 
 
@@ -614,9 +704,13 @@ async def _attachment_counts(session: Any, task_ids: list[UUID]) -> dict[UUID, i
     if not task_ids:
         return {}
     rows = await session.execute(
-        select(m.TaskAttachment.task_id, func.count())
-        .where(m.TaskAttachment.task_id.in_(task_ids))
-        .group_by(m.TaskAttachment.task_id)
+        select(m.StoredFile.entity_id, func.count())
+        .where(
+            m.StoredFile.entity_type == "task",
+            m.StoredFile.entity_id.in_(task_ids),
+            m.StoredFile.uploaded_at.is_not(None),
+        )
+        .group_by(m.StoredFile.entity_id)
     )
     return dict(rows.all())
 
@@ -652,13 +746,12 @@ async def _board_detail(boards: BoardService, access: BoardAccess) -> BoardDetai
         task_count=len(tasks),
         due=max(dues) if dues else board.due_date,
         status=_status(len(tasks), sum(1 for t in tasks if t.completed_at)),
+        access=access,
     )
     return BoardDetail(
         **{f: getattr(summary, f) for f in Board.__struct_fields__},
         lists=[TaskList(id=tl.id, title=tl.title, position=tl.position, tasks=by_list[tl.id]) for tl in lists],
         members=[_member(mem, board.business_id) for mem in await _members(session, board.id)],
-        can_edit=access.can_edit,
-        can_manage=access.can_manage,
     )
 
 

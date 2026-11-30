@@ -1,4 +1,4 @@
-# Production-like stack: Postgres + one-shot migrate/seed + API (code baked into the image).
+# Production-like stack: Postgres + Garage file store + one-shot migrate/seed + API + hourly file sweep.
 #   docker compose up -d --build        start everything
 #   docker compose logs -f api          follow the API logs
 #   docker compose down                 stop (add -v to wipe the database)
@@ -25,20 +25,41 @@ services:
       retries: 30
     restart: unless-stopped
 
+  # File store (S3-compatible). Not reachable from outside: the API talks to it on this network and
+  # the frontend's nginx forwards /<bucket>/ to it, so browsers get files from the app's own address.
+  storage:
+    image: dxflrs/garage:v2.1.0
+    environment:
+      GARAGE_RPC_SECRET: ${GARAGE_RPC_SECRET:?set GARAGE_RPC_SECRET in .env}
+      GARAGE_ADMIN_TOKEN: ${STORAGE_ADMIN_TOKEN:?set STORAGE_ADMIN_TOKEN in .env}
+    volumes:
+      - ./docker/garage.toml:/etc/garage.toml:ro
+      - garage_meta:/var/lib/garage/meta
+      - garage_data:/var/lib/garage/data
+    networks:
+      default:
+      pure-erp:
+        aliases: [pure-erp-storage]
+    restart: unless-stopped
+
   # Applies migrations, then seeds the company, businesses, roles, pipeline stages and
   # (when SEED_ADMIN_EMAIL/SEED_ADMIN_PASSWORD are set in .env) the first admin. Safe to rerun.
   migrate:
     build:
       context: .
       target: prod
-    command: ["sh", "-c", "app database upgrade --no-prompt && app seed"]
+    command: ["sh", "-c", "app database upgrade --no-prompt && app storage init && app seed"]
     env_file: .env
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-pure}:${POSTGRES_PASSWORD:-pure}@db:5432/${POSTGRES_DB:-pure_erp}
       DATABASE_POOL_DISABLED: "true"
+      STORAGE_ENDPOINT: http://storage:3900
+      STORAGE_ADMIN_URL: http://storage:3903
     depends_on:
       db:
         condition: service_healthy
+      storage:
+        condition: service_started
     restart: "no"
 
   api:
@@ -48,6 +69,7 @@ services:
     env_file: .env
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-pure}:${POSTGRES_PASSWORD:-pure}@db:5432/${POSTGRES_DB:-pure_erp}
+      STORAGE_ENDPOINT: http://storage:3900
     ports:
       - "${API_HOST_PORT:-127.0.0.1:8100}:8000"
     depends_on:
@@ -61,8 +83,26 @@ services:
         aliases: [pure-erp-api]
     restart: unless-stopped
 
+  # Hourly clean-up: unfinished uploads, files of deleted records, stored objects nothing points to.
+  storage-sweep:
+    build:
+      context: .
+      target: prod
+    command: ["sh", "-c", "while true; do app storage sweep; sleep 3600; done"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-pure}:${POSTGRES_PASSWORD:-pure}@db:5432/${POSTGRES_DB:-pure_erp}
+      DATABASE_POOL_DISABLED: "true"
+      STORAGE_ENDPOINT: http://storage:3900
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
 volumes:
   pg_data:
+  garage_meta:
+  garage_data:
 
 networks:
   pure-erp:

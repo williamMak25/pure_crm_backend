@@ -21,6 +21,14 @@ Color = Annotated[str, msgspec.Meta(pattern=r"^#[0-9A-Fa-f]{6}$")]
 Tag = Annotated[str, msgspec.Meta(min_length=1, max_length=50)]
 Rating = Annotated[int, msgspec.Meta(ge=0, le=5)]
 Amount = Annotated[float, msgspec.Meta(ge=0)]
+SocialLink = Annotated[
+    str,
+    msgspec.Meta(
+        pattern=r"^https?://[^\s/?#]+\.[^\s/?#]+[^\s]*$",
+        max_length=300,
+        description="Full http(s) URL of the lead's social media page, e.g. https://www.facebook.com/page",
+    ),
+]
 
 
 # ---------- Contacts ----------
@@ -89,13 +97,17 @@ class Lead(CamelizedBaseStruct):
 
     id: UUID
     name: str
-    company: str | None
+    social_media_link: str | None
     email: str | None
     phone: str | None
     business: str
     business_id: UUID
     owner: str | None
     owner_id: UUID | None
+    """Assigned Owner: the lead's consultant ("Consultant By" on its card)."""
+    salesperson: Ref | None
+    """The card's "Saleperson" once it is on the pipeline."""
+    tags: list[str]
     follow_up_date: dt.date | None
     status: m.LeadStatus
     notes: str | None
@@ -103,24 +115,31 @@ class Lead(CamelizedBaseStruct):
     """The pipeline card, once the lead is "In Pipeline"."""
     stage: str | None
     """Its pipeline stage."""
+    first_university: Ref | None
+    second_university: Ref | None
+    third_university: Ref | None
+    """Priority universities, shared with the pipeline card."""
 
     @classmethod
     def from_model(cls, c: m.Contact, deal: m.Deal | None = None) -> Lead:
         return cls(
             id=c.id,
             name=c.name,
-            company=c.company_name,
+            social_media_link=c.social_media_link,
             email=c.email,
             phone=c.phone,
             business=c.business.name,
             business_id=c.business_id,
             owner=c.owner.name if c.owner else None,
             owner_id=c.owner_id,
+            salesperson=Ref(id=c.salesperson.id, name=c.salesperson.name) if c.salesperson else None,
+            tags=list(c.tags or []),
             follow_up_date=c.follow_up_date,
             status=c.lead_status or m.LeadStatus.OPEN,
             notes=c.notes,
             deal_id=deal.id if deal else None,
             stage=deal.stage.name if deal else None,
+            **priority_universities(c),
         )
 
 
@@ -128,7 +147,7 @@ class LeadCreate(CamelizedBaseStruct):
     """New lead. With status "New" it goes straight into the pipeline's New stage."""
 
     name: Name
-    company: Name | None = None
+    social_media_link: SocialLink | None = None
     email: Email | None = None
     phone: Phone | None = None
     owner: Owner | None = None
@@ -136,19 +155,29 @@ class LeadCreate(CamelizedBaseStruct):
     follow_up_date: dt.date | None = None
     status: m.LeadStatus = m.LeadStatus.OPEN
     notes: str | None = None
+    salesperson_id: UUID | None = None
+    tags: list[Tag] = msgspec.field(default_factory=list)
+    first_university_id: UUID | None = None
+    second_university_id: UUID | None = None
+    third_university_id: UUID | None = None
 
 
 class LeadUpdate(CamelizedBaseStruct, omit_defaults=True):
     """Setting `status` to "New" sends the lead into the pipeline's New stage."""
 
     name: Name | msgspec.UnsetType = msgspec.UNSET
-    company: Name | None | msgspec.UnsetType = msgspec.UNSET
+    social_media_link: SocialLink | None | msgspec.UnsetType = msgspec.UNSET
     email: Email | None | msgspec.UnsetType = msgspec.UNSET
     phone: Phone | None | msgspec.UnsetType = msgspec.UNSET
     owner: Owner | None | msgspec.UnsetType = msgspec.UNSET
     follow_up_date: dt.date | None | msgspec.UnsetType = msgspec.UNSET
     status: m.LeadStatus | msgspec.UnsetType = msgspec.UNSET
     notes: str | None | msgspec.UnsetType = msgspec.UNSET
+    salesperson_id: UUID | None | msgspec.UnsetType = msgspec.UNSET
+    tags: list[Tag] | msgspec.UnsetType = msgspec.UNSET
+    first_university_id: UUID | None | msgspec.UnsetType = msgspec.UNSET
+    second_university_id: UUID | None | msgspec.UnsetType = msgspec.UNSET
+    third_university_id: UUID | None | msgspec.UnsetType = msgspec.UNSET
 
 
 # ---------- Universities ----------
@@ -247,11 +276,15 @@ class Deal(CamelizedBaseStruct):
     stage_id: UUID
     contact_id: UUID | None
     name: str
-    company: str | None
+    social_media_link: str | None
+    """The contact's, shown on the card in place of the company."""
     amount: float | None
     tags: list[str]
     rating: int
     date: dt.date | None
+    """Expected closing."""
+    follow_up_date: dt.date | None
+    """The contact's follow-up date (shared with the Leads tab and the Follow-up tab)."""
     scheduled: bool
     position: int
     owner: UserSummary | None
@@ -263,11 +296,12 @@ class Deal(CamelizedBaseStruct):
             stage_id=d.stage_id,
             contact_id=d.contact_id,
             name=d.name,
-            company=d.contact.company_name if d.contact else None,
+            social_media_link=d.contact.social_media_link if d.contact else None,
             amount=float(d.amount) if d.amount is not None else None,
             tags=list(d.tags or []),
             rating=d.rating,
             date=d.expected_date,
+            follow_up_date=d.contact.follow_up_date if d.contact else None,
             scheduled=d.scheduled,
             position=d.position,
             owner=UserSummary.from_user(d.owner, d.business_id) if d.owner else None,
@@ -279,6 +313,8 @@ class PipelineStage(CamelizedBaseStruct):
     name: str
     color: str
     position: int
+    count: int
+    """Number of deals in the stage (the "New (12)" header)."""
     progress: float
     """Share of the business's deals that sit in this stage, 0 to 1."""
     total: float
@@ -304,18 +340,31 @@ class Ref(CamelizedBaseStruct):
     name: str
 
 
+PRIORITY_UNIVERSITIES = ("first_university", "second_university", "third_university")
+"""A lead's 1st, 2nd and 3rd priority universities (attributes on `Contact`)."""
+
+
+def priority_universities(c: m.Contact) -> dict[str, Ref | None]:
+    return {f: Ref(id=u.id, name=u.name) if (u := getattr(c, f)) is not None else None for f in PRIORITY_UNIVERSITIES}
+
+
 class DealDetail(Deal):
-    """The "Edit Pipeline" dialog. Email and phone are the linked contact's."""
+    """The "Edit Pipeline" dialog. Email, phone, social link and follow-up date are the linked contact's."""
 
     business: str
     business_id: UUID
     stage_name: str
     email: str | None
     phone: str | None
-    social_media_link: str | None
     consultant: Ref | None
+    """A company member."""
     opened_at: dt.datetime
     university: Ref | None
+    """The selected university."""
+    first_university: Ref | None
+    second_university: Ref | None
+    third_university: Ref | None
+    """The lead's priority universities."""
 
     @classmethod
     def from_model(cls, d: m.Deal) -> DealDetail:  # type: ignore[override]
@@ -327,34 +376,35 @@ class DealDetail(Deal):
             stage_name=d.stage.name,
             email=d.contact.email if d.contact else None,
             phone=d.contact.phone if d.contact else None,
-            social_media_link=d.social_media_link,
             consultant=Ref(id=d.consultant.id, name=d.consultant.name) if d.consultant else None,
             opened_at=d.opened_at,
             university=Ref(id=d.university.id, name=d.university.name) if d.university else None,
+            **(priority_universities(d.contact) if d.contact else dict.fromkeys(PRIORITY_UNIVERSITIES)),
         )
 
 
-Url = Annotated[str, msgspec.Meta(max_length=300)]
-
-
 class DealCreate(CamelizedBaseStruct):
-    """A card in a stage. Without `contactId`, a new Lead contact is created from name/company/email/phone."""
+    """A card in a stage. Without `contactId`, a new Lead contact is created from name/email/phone/social link."""
 
     name: Name
     contact_id: UUID | None = None
-    company: Name | None = None
     email: Email | None = None
     phone: Phone | None = None
     amount: Amount | None = None
     tags: list[Tag] = msgspec.field(default_factory=list)
     rating: Rating = 0
     date: dt.date | None = None
+    follow_up_date: dt.date | None = None
     scheduled: bool = False
     owner: Owner | None = None
     """Defaults to the signed-in user."""
-    social_media_link: Url | None = None
+    social_media_link: SocialLink | None = None
     consultant_id: UUID | None = None
+    """A company member's user id."""
     university_id: UUID | None = None
+    first_university_id: UUID | None = None
+    second_university_id: UUID | None = None
+    third_university_id: UUID | None = None
 
 
 class DealUpdate(CamelizedBaseStruct, omit_defaults=True):
@@ -373,10 +423,15 @@ class DealUpdate(CamelizedBaseStruct, omit_defaults=True):
     """Renames the deal and its linked contact."""
     email: Email | None | msgspec.UnsetType = msgspec.UNSET
     phone: Phone | None | msgspec.UnsetType = msgspec.UNSET
-    social_media_link: Url | None | msgspec.UnsetType = msgspec.UNSET
+    social_media_link: SocialLink | None | msgspec.UnsetType = msgspec.UNSET
+    follow_up_date: dt.date | None | msgspec.UnsetType = msgspec.UNSET
     consultant_id: UUID | None | msgspec.UnsetType = msgspec.UNSET
     opened_at: dt.datetime | msgspec.UnsetType = msgspec.UNSET
     university_id: UUID | None | msgspec.UnsetType = msgspec.UNSET
+    first_university_id: UUID | None | msgspec.UnsetType = msgspec.UNSET
+    second_university_id: UUID | None | msgspec.UnsetType = msgspec.UNSET
+    third_university_id: UUID | None | msgspec.UnsetType = msgspec.UNSET
+    """The lead's priority universities (saved on the lead)."""
 
 
 # ---------- Deal timeline ----------
@@ -453,3 +508,128 @@ class DealActivityUpdate(CamelizedBaseStruct, omit_defaults=True):
     due_date: dt.date | None | msgspec.UnsetType = msgspec.UNSET
     assigned_to: Owner | None | msgspec.UnsetType = msgspec.UNSET
     done: bool | msgspec.UnsetType = msgspec.UNSET
+
+
+class DealChange(CamelizedBaseStruct):
+    """One system-written entry of a card's change history ("Stage changed from New to Contacted")."""
+
+    id: UUID
+    action: str
+    """"create" or "update"."""
+    field: str | None
+    label: str
+    """What changed, e.g. "Stage" or "Follow-up date"."""
+    old_value: str | None
+    new_value: str | None
+    author: UserSummary | None
+    created_at: dt.datetime
+
+    @classmethod
+    def from_model(cls, log: m.ActivityLog, author: m.User | None) -> DealChange:
+        data = log.data or {}
+        return cls(
+            id=log.id,
+            action=log.action,
+            field=data.get("field"),
+            label=data.get("label") or log.title,
+            old_value=data.get("from"),
+            new_value=data.get("to"),
+            author=UserSummary.from_user(author) if author else None,
+            created_at=log.created_at,
+        )
+
+
+# ---------- Follow-up tab ----------
+class FollowUp(CamelizedBaseStruct):
+    """A pipeline card with a follow-up date. Not a separate record: `id` is the deal's."""
+
+    id: UUID
+    name: str
+    stage_id: UUID
+    stage_name: str
+    stage_color: str
+    follow_up_date: dt.date
+    email: str | None
+    phone: str | None
+    social_media_link: str | None
+    owner: UserSummary | None
+    consultant: Ref | None
+
+    @classmethod
+    def from_model(cls, d: m.Deal) -> FollowUp:
+        contact = d.contact
+        return cls(
+            id=d.id,
+            name=d.name,
+            stage_id=d.stage_id,
+            stage_name=d.stage.name,
+            stage_color=d.stage.color,
+            follow_up_date=contact.follow_up_date,  # type: ignore[union-attr,arg-type]
+            email=contact.email if contact else None,
+            phone=contact.phone if contact else None,
+            social_media_link=contact.social_media_link if contact else None,
+            owner=UserSummary.from_user(d.owner, d.business_id) if d.owner else None,
+            consultant=Ref(id=d.consultant.id, name=d.consultant.name) if d.consultant else None,
+        )
+
+
+class FollowUps(CamelizedBaseStruct):
+    today: dt.date
+    """Today in the company's timezone."""
+    timezone: str
+    due_today: list[FollowUp]
+    upcoming: list[FollowUp]
+
+
+# ---------- Navbar search ----------
+class SearchHit(CamelizedBaseStruct):
+    """`kind` is "deal" (pipeline card), "lead" or "contact" (student). `dealId` opens the card."""
+
+    kind: str
+    id: UUID
+    name: str
+    detail: str | None
+    """Email, phone or stage, whichever helps tell results apart."""
+    deal_id: UUID | None = None
+
+
+class SearchResults(CamelizedBaseStruct):
+    query: str
+    hits: list[SearchHit]
+
+
+# ---------- Pipeline chart and saved searches ----------
+class StatGroup(CamelizedBaseStruct):
+    key: str
+    """An id, `none`, or a date bucket such as `2026-11`."""
+    label: str
+
+
+class StatSeries(StatGroup):
+    values: list[float]
+    """One value per group, in the order of `groups`."""
+
+
+class DealStats(CamelizedBaseStruct):
+    """Totals for the pipeline chart, over the same filters as the board."""
+
+    measure: str
+    group_by: list[str]
+    groups: list[StatGroup]
+    series: list[StatSeries]
+    """One series without a second grouping (its label is empty)."""
+    deals: int
+    """Cards matching the filters."""
+
+
+class SavedFilter(CamelizedBaseStruct):
+    id: UUID
+    page: str
+    name: str
+    query: str
+
+
+class SavedFilterCreate(CamelizedBaseStruct):
+    page: Annotated[str, msgspec.Meta(pattern=r"^[a-z-]{1,30}$")]
+    name: Annotated[str, msgspec.Meta(min_length=1, max_length=80)]
+    query: Annotated[str, msgspec.Meta(max_length=2000)]

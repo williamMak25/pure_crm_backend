@@ -46,7 +46,7 @@ async def test_members_are_per_company(client: AsyncTestClient[Litestar]) -> Non
 
     # Role per company: changing it at GPM leaves PURE Education alone.
     roles = {r["name"]: r for r in (await client.get("/api/settings/roles")).json()}
-    assert list(roles) == ["Super Admin", "Admin", "Manager", "Accountant", "HR", "Staff"]
+    assert list(roles) == ["Super Admin", "Admin", "Manager", "Accountant", "HR", "Staff", "Consultant"]
     updated = await client.patch(f"/api/settings/users/{user['id']}", json={"roleId": roles["Accountant"]["id"]})
     assert updated.status_code == 200 and updated.json()["role"] == "Accountant"
     use_company(client, "PURE Education")
@@ -170,7 +170,7 @@ async def test_company_profile_and_lifecycle(client: AsyncTestClient[Litestar]) 
         "Qualified",
         "Won",
     ]
-    assert len((await client.get("/api/settings/roles")).json()) == 6
+    assert len((await client.get("/api/settings/roles")).json()) == 7
     renamed = await client.patch("/api/settings/company", json={"name": "Test Company Renamed"})
     assert renamed.json()["name"] == "Test Company Renamed"
 

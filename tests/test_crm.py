@@ -120,11 +120,17 @@ async def test_pipeline(client: AsyncTestClient[Litestar]) -> None:
 
     deal = await client.post(
         f"/api/crm/pipeline/{new['id']}/deals",
-        json={"name": unique("Aung Myint"), "company": "ABC Education", "amount": 40000, "tags": ["Tiktok"]},
+        json={
+            "name": unique("Aung Myint"),
+            "socialMediaLink": "https://www.facebook.com/aung.myint",
+            "amount": 40000,
+            "tags": ["Tiktok"],
+        },
     )
     assert deal.status_code == 201, deal.text
     card = deal.json()
-    assert card["company"] == "ABC Education"
+    assert card["socialMediaLink"] == "https://www.facebook.com/aung.myint"
+    assert "company" not in card
     assert card["owner"]["name"] == "Test Admin" and card["owner"]["role"] == "Super Admin"
     lead = (await client.get(f"/api/crm/leads/{card['contactId']}")).json()
     assert lead["status"] == "In Pipeline" and lead["dealId"] == card["id"]
@@ -144,6 +150,7 @@ async def test_pipeline(client: AsyncTestClient[Litestar]) -> None:
     board = {s["id"]: s for s in (await client.get("/api/crm/pipeline")).json()}
     assert board[contacted["id"]]["total"] >= 40000
     assert sum(s["progress"] for s in board.values()) == 1
+    assert all(s["count"] == len(s["deals"]) for s in board.values())
 
     added = await client.post("/api/crm/pipeline", json={"name": "Proposal"})
     assert added.status_code == 201
@@ -169,9 +176,9 @@ async def test_deal_detail_timeline_and_activities(client: AsyncTestClient[Lites
     stages = (await client.get("/api/crm/pipeline")).json()
     new, contacted = stages[0], stages[1]
     uni = (await client.post("/api/crm/universities", json={"name": unique("KMD College")})).json()
-    consultant = (await client.post("/api/crm/consultants", json={"name": unique("Min Aye")})).json()
     people = (await client.get("/api/crm/people")).json()
     assert "Test Admin" in {p["name"] for p in people}
+    consultant = next(p for p in people if p["name"] == "Test Admin")  # "Consultant By" is a company member
 
     card = (
         await client.post(
@@ -221,8 +228,10 @@ async def test_deal_detail_timeline_and_activities(client: AsyncTestClient[Lites
     assert note.status_code == 201
 
     notes = (await client.get(f"/api/crm/deals/{card['id']}/messages", params={"kind": "note"})).json()
-    assert notes[0]["body"] == "Called back"
-    assert any("Stage changed from New to Contacted" in n["body"] for n in notes)
+    assert [n["body"] for n in notes] == ["Called back"]  # stage moves go to the change history, not notes
+    changes = (await client.get(f"/api/crm/deals/{card['id']}/history")).json()
+    stage_change = next(c for c in changes if c["field"] == "stage")
+    assert (stage_change["oldValue"], stage_change["newValue"]) == ("New", "Contacted")
     found = (await client.get(f"/api/crm/deals/{card['id']}/messages", params={"search": "greet"})).json()
     assert [m["subject"] for m in found] == ["Greeting"]
 
@@ -248,7 +257,8 @@ async def test_leads_move_into_the_pipeline(client: AsyncTestClient[Litestar]) -
     await login(client, ADMIN)
     use_company(client, "PURE Education")
     created = await client.post(
-        "/api/crm/leads", json={"name": unique("Su Su"), "company": "ABC", "email": "su@example.com"}
+        "/api/crm/leads",
+        json={"name": unique("Su Su"), "socialMediaLink": "https://www.instagram.com/susu", "email": "su@example.com"},
     )
     assert created.status_code == 201, created.text
     lead = created.json()
@@ -276,9 +286,10 @@ async def test_leads_move_into_the_pipeline(client: AsyncTestClient[Litestar]) -
     stages = (await client.get("/api/crm/pipeline")).json()
     new_stage = next(st for st in stages if st["name"] == "New")
     cards = [d for d in new_stage["deals"] if d["contactId"] == lead["id"]]
-    assert len(cards) == 1 and cards[0]["name"] == lead["name"] and cards[0]["company"] == "ABC"
-    notes = (await client.get(f"/api/crm/deals/{body['dealId']}/messages", params={"kind": "note"})).json()
-    assert any(n["body"] == "Moved here from Leads" for n in notes)
+    assert len(cards) == 1 and cards[0]["name"] == lead["name"]
+    assert cards[0]["socialMediaLink"] == "https://www.instagram.com/susu"
+    changes = (await client.get(f"/api/crm/deals/{body['dealId']}/history")).json()
+    assert changes[-1]["action"] == "create" and changes[-1]["label"] == "Moved here from Leads"
     in_pipeline = (await client.get("/api/crm/leads", params={"status": "In Pipeline"})).json()
     assert lead["id"] in {row["id"] for row in in_pipeline["items"]}
 

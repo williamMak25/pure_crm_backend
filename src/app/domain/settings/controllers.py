@@ -47,7 +47,7 @@ can_read = requires_permission(m.AppModule.SETTINGS, m.PermissionAction.READ)
 can_create = requires_permission(m.AppModule.SETTINGS, m.PermissionAction.CREATE)
 can_update = requires_permission(m.AppModule.SETTINGS, m.PermissionAction.UPDATE)
 
-ROLE_ORDER = ("Super Admin", "Admin", "Manager", "Accountant", "HR", "Staff")
+ROLE_ORDER = ("Super Admin", "Admin", "Manager", "Accountant", "HR", "Staff", "Consultant")
 """Order of the role list in Figma "Roles & Permissions"."""
 SESSION_TIMEOUTS = {"15 minutes": 15, "30 minutes": 30, "1 hour": 60, "8 hours": 480}
 PASSWORD_EXPIRY = {"30 days": 30, "60 days": 60, "90 days": 90, "Never": None}

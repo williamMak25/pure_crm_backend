@@ -8,18 +8,21 @@ from datetime import date as dt_date
 from decimal import Decimal
 from typing import Annotated, Any
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from advanced_alchemy.filters import OrderBy
-from litestar import Controller, delete, get, patch, post
+from litestar import Controller, Request, delete, get, patch, post
 from litestar.di import NamedDependency, Provide
 from litestar.exceptions import ClientException, NotFoundException
 from litestar.params import FromPath, FromQuery, JSONBody, QueryParameter
 from litestar.status_codes import HTTP_409_CONFLICT
-from sqlalchemy import func, or_, select
+from sqlalchemy import exists, func, or_, select
 
 from app.db import models as m
-from app.domain.accounts.guards import requires_permission
+from app.domain.accounts.guards import requires_company_super_admin, requires_permission
 from app.domain.accounts.schemas import UserSummary
+from app.domain.crm import history
+from app.domain.crm.filters import MEASURES, DealFilters, company_today, totals
 from app.domain.crm.schemas import (
     LEAD_INPUT_STATUSES,
     Consultant,
@@ -32,17 +35,27 @@ from app.domain.crm.schemas import (
     DealActivity,
     DealActivityCreate,
     DealActivityUpdate,
+    DealChange,
     DealCreate,
     DealDetail,
     DealMessage,
     DealMessageCreate,
+    DealStats,
     DealUpdate,
+    FollowUp,
+    FollowUps,
     Lead,
     LeadCreate,
     LeadUpdate,
     PipelineStage,
+    SavedFilter,
+    SavedFilterCreate,
+    SearchHit,
+    SearchResults,
     StageCreate,
     StageUpdate,
+    StatGroup,
+    StatSeries,
     University,
     UniversityCreate,
     UniversityUpdate,
@@ -78,6 +91,8 @@ can_read = requires_permission(m.AppModule.CRM, m.PermissionAction.READ)
 can_create = requires_permission(m.AppModule.CRM, m.PermissionAction.CREATE)
 can_update = requires_permission(m.AppModule.CRM, m.PermissionAction.UPDATE)
 can_delete = requires_permission(m.AppModule.CRM, m.PermissionAction.DELETE)
+can_manage_stages = requires_company_super_admin
+"""Adding, renaming, reordering and removing pipeline stages is for the company's Super Admin only."""
 
 STAGE_COLORS = ("#22C55E", "#F97316", "#D51F2E", "#3B82F6", "#8B5CF6", "#EAB308")
 """Colors given to new stages in turn: the four from the Figma pipeline, then two more."""
@@ -213,7 +228,7 @@ class LeadController(Controller):
             contacts_service,
             company,
             list_query,
-            search=[m.Contact.name, m.Contact.company_name, m.Contact.email, m.Contact.phone],
+            search=[m.Contact.name, m.Contact.email, m.Contact.phone, m.Contact.social_media_link],
             status_enum=m.LeadStatus,
             status_column=m.Contact.lead_status,
             where=[m.Contact.kind == m.ContactKind.LEAD],
@@ -233,20 +248,24 @@ class LeadController(Controller):
     ) -> Lead:
         _check_lead_status(data.status)
         session = contacts_service.repository.session
-        owner = await resolve_user(session, data.owner, company.id) if data.owner else current_user
+        owner = await _lead_owner(session, data.owner, company.id)
         lead = m.Contact(
             business_id=company.id,
-            owner_id=owner.id,
+            owner_id=owner.id if owner else None,
             kind=m.ContactKind.LEAD,
             lead_status=m.LeadStatus.OPEN if data.status == m.LeadStatus.NEW else data.status,
             name=data.name,
-            company_name=data.company,
+            social_media_link=data.social_media_link,
             email=data.email,
             phone=data.phone,
             follow_up_date=data.follow_up_date,
             notes=data.notes,
+            tags=list(dict.fromkeys(data.tags)),
         )
         lead.business, lead.owner = company, owner
+        lead.salesperson = await _salesperson(session, data.salesperson_id, company.id)
+        lead.salesperson_id = lead.salesperson.id if lead.salesperson else None
+        await _set_priority_universities(session, lead, data.to_dict(), company.id)
         lead = await contacts_service.create(lead)
         deal = None
         if data.status == m.LeadStatus.NEW:
@@ -275,13 +294,40 @@ class LeadController(Controller):
         lead_id: FromPath[UUID],
         data: JSONBody[LeadUpdate],
     ) -> Lead:
-        """Edit a lead. Changing the status to "New" moves it into the pipeline (once)."""
+        """Edit a lead. Changing the status to "New" moves it into the pipeline (once).
+
+        Name, email, phone, social link and follow-up date are shared with the lead's pipeline card,
+        so changing them here shows up in the card's change history too.
+        """
         lead = await get_scoped(contacts_service, company, lead_id, m.Contact.kind == m.ContactKind.LEAD)
         changes = data.to_dict()
         status = changes.pop("status", None)
         if status is not None:
             _check_lead_status(status)
-        await apply_changes(lead, changes, contacts_service, {"company": "company_name"})
+        session = contacts_service.repository.session
+        cards = list(await deals_service.get_many(m.Deal.contact_id == lead.id))
+        before = {card.id: history.snapshot(card) for card in cards}
+        if "owner" in changes:
+            ref = changes.pop("owner")
+            owner = await _lead_owner(session, ref, company.id, keep=lead.owner)
+            lead.owner_id, lead.owner = (owner.id if owner else None), owner
+            for card in cards:  # the lead's Assigned Owner is its card's "Consultant By"
+                card.consultant_id, card.consultant = lead.owner_id, owner
+        # Sales person and tags are the card's too.
+        if "salesperson_id" in changes:
+            lead.salesperson = await _salesperson(session, changes.pop("salesperson_id"), company.id)
+            lead.salesperson_id = lead.salesperson.id if lead.salesperson else None
+            for card in cards:
+                card.owner_id, card.owner = lead.salesperson_id, lead.salesperson
+        if "tags" in changes:
+            lead.tags = list(dict.fromkeys(changes.pop("tags")))
+            for card in cards:
+                card.tags = list(lead.tags)
+        await _set_priority_universities(session, lead, changes, company.id)
+        await apply_changes(lead, changes, contacts_service)
+        for card in cards:
+            card.name = lead.name  # the card is named after its lead
+            history.record_changes(session, card, current_user, before[card.id], history.snapshot(card))
         deal = (await _deals_by_contact(deals_service, [lead.id])).get(lead.id)
         if status == m.LeadStatus.NEW:
             if deal is None:
@@ -494,30 +540,122 @@ class PipelineController(Controller):
         deals_service: NamedDependency[DealService],
         current_user: NamedDependency[m.User],
         company: NamedDependency[m.Business],
+        request: Request[m.User, Any, Any],
     ) -> list[PipelineStage]:
-        """Every stage of the company's pipeline, in order, with its deals."""
+        """Every stage of the company's pipeline, in order, with its deals.
+
+        Takes the pipeline filters (see `crm.filters`): only matching cards are listed, and with
+        `stage=` only those stages.
+        """
         found = company
+        filters = DealFilters.from_query(request.query_params)
         order = (OrderBy("position", "asc"), OrderBy("created_at", "asc"))
-        stages = await stages_service.get_many(m.PipelineStage.business_id == found.id, *order)
-        deals = await deals_service.get_many(m.Deal.business_id == found.id, *order)
+        stage_filter = [m.PipelineStage.id.in_(filters.stage)] if filters.stage else []
+        stages = await stages_service.get_many(m.PipelineStage.business_id == found.id, *stage_filter, *order)
+        deals = await deals_service.get_many(*filters.conditions(found, current_user), *order)
 
         by_stage: dict[UUID, list[m.Deal]] = defaultdict(list)
         for deal in deals:
             by_stage[deal.stage_id].append(deal)
-        return [
-            PipelineStage(
-                id=stage.id,
-                name=stage.name,
-                color=stage.color,
-                position=stage.position,
-                progress=len(by_stage[stage.id]) / len(deals) if deals else 0,
-                total=float(sum((d.amount or Decimal(0) for d in by_stage[stage.id]), Decimal(0))),
-                deals=[Deal.from_model(d) for d in by_stage[stage.id]],
-            )
-            for stage in stages
-        ]
+        return [_stage_out(stage, by_stage[stage.id], len(deals)) for stage in stages]
 
-    @post("/pipeline", operation_id="CreatePipelineStage", guards=[can_create])
+    @get("/deals/stats", operation_id="GetDealStats", guards=[can_read])
+    async def deal_stats(
+        self,
+        deals_service: NamedDependency[DealService],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        request: Request[m.User, Any, Any],
+        measure: Annotated[str, QueryParameter(query="measure")] = "count",
+    ) -> DealStats:
+        """The pipeline chart: a measure per group (`groupBy`, up to two), over the board's filters.
+
+        `groupBy=stage&groupBy=owner` gives one series per sales person. Dates group by `day`, `week`,
+        `month` or `year` (`groupBy=created:month`). Measures: `count`, `amount` (sum), `priority` (average stars).
+        """
+        if measure not in MEASURES:
+            raise ApplicationClientError(f"Unknown measure. Use {', '.join(MEASURES)}")
+        group_by = request.query_params.getall("groupBy", []) or ["stage"]
+        if len(group_by) > 2:
+            raise ApplicationClientError("Group by at most two fields")
+        filters = DealFilters.from_query(request.query_params)
+        deals = list(await deals_service.get_many(*filters.conditions(company, current_user)))
+        _, zone = company_today(company)
+        groups, series, values = totals(deals, group_by, measure, zone)
+        return DealStats(
+            measure=measure,
+            group_by=group_by,
+            groups=[StatGroup(key=k, label=label) for k, label, _ in groups],
+            series=[
+                StatSeries(key=s, label=label, values=[values.get((g, s), 0) for g, _, _ in groups])
+                for s, label, _ in series
+            ],
+            deals=len(deals),
+        )
+
+    # ---------- saved searches ("Favorites") ----------
+    @get("/saved-filters", operation_id="ListSavedFilters", guards=[can_read])
+    async def list_saved_filters(
+        self,
+        deals_service: NamedDependency[DealService],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        page: Annotated[str, QueryParameter(query="page")],
+    ) -> list[SavedFilter]:
+        """The signed-in user's saved searches on one page, by name."""
+        rows = await deals_service.repository.session.scalars(
+            select(m.SavedFilter)
+            .where(
+                m.SavedFilter.user_id == current_user.id,
+                m.SavedFilter.business_id == company.id,
+                m.SavedFilter.page == page,
+            )
+            .order_by(func.lower(m.SavedFilter.name))
+        )
+        return [SavedFilter(id=r.id, page=r.page, name=r.name, query=r.query) for r in rows]
+
+    @post("/saved-filters", operation_id="SaveFilter", guards=[can_read])
+    async def save_filter(
+        self,
+        deals_service: NamedDependency[DealService],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        data: JSONBody[SavedFilterCreate],
+    ) -> SavedFilter:
+        """Save the current search. Saving under an existing name replaces it."""
+        session = deals_service.repository.session
+        name = data.name.strip()
+        if not name:
+            raise ApplicationClientError("Give the search a name")
+        row = await session.scalar(
+            select(m.SavedFilter).where(
+                m.SavedFilter.user_id == current_user.id,
+                m.SavedFilter.business_id == company.id,
+                m.SavedFilter.page == data.page,
+                func.lower(m.SavedFilter.name) == name.lower(),
+            )
+        )
+        if row is None:
+            row = m.SavedFilter(business_id=company.id, user_id=current_user.id, page=data.page, name=name, query="")
+            session.add(row)
+        row.name, row.query = name, data.query.lstrip("?")
+        await session.flush()
+        return SavedFilter(id=row.id, page=row.page, name=row.name, query=row.query)
+
+    @delete("/saved-filters/{filter_id:uuid}", operation_id="DeleteSavedFilter", guards=[can_read])
+    async def delete_saved_filter(
+        self,
+        deals_service: NamedDependency[DealService],
+        current_user: NamedDependency[m.User],
+        filter_id: FromPath[UUID],
+    ) -> None:
+        session = deals_service.repository.session
+        row = await session.get(m.SavedFilter, filter_id)
+        if row is None or row.user_id != current_user.id:
+            raise NotFoundException(detail="Saved search not found")
+        await session.delete(row)
+
+    @post("/pipeline", operation_id="CreatePipelineStage", guards=[can_manage_stages])
     async def create_stage(
         self,
         stages_service: NamedDependency[PipelineStageService],
@@ -526,20 +664,22 @@ class PipelineController(Controller):
         data: JSONBody[StageCreate],
     ) -> PipelineStage:
         business = company
+        name = data.name.strip()
+        if not name:
+            raise ApplicationClientError("Give the stage a name")
+        await _check_stage_name(stages_service, business, name)
         count = await stages_service.count(m.PipelineStage.business_id == business.id)
         stage = await stages_service.create(
             m.PipelineStage(
                 business_id=business.id,
-                name=data.name,
+                name=name,
                 color=data.color or STAGE_COLORS[count % len(STAGE_COLORS)],
                 position=count,
             )
         )
-        return PipelineStage(
-            id=stage.id, name=stage.name, color=stage.color, position=stage.position, progress=0, total=0, deals=[]
-        )
+        return _stage_out(stage, [], 0)
 
-    @patch("/pipeline/{stage_id:uuid}", operation_id="UpdatePipelineStage", guards=[can_update])
+    @patch("/pipeline/{stage_id:uuid}", operation_id="UpdatePipelineStage", guards=[can_manage_stages])
     async def update_stage(
         self,
         stages_service: NamedDependency[PipelineStageService],
@@ -549,23 +689,40 @@ class PipelineController(Controller):
         stage_id: FromPath[UUID],
         data: JSONBody[StageUpdate],
     ) -> PipelineStage:
+        """Rename, recolor or reorder a stage. Cards keep their stage (they point at its id, not its name).
+
+        `position` moves the stage to that index and renumbers the others.
+        """
         stage = await get_scoped(stages_service, company, stage_id)
-        for key, value in data.to_dict().items():
+        changes = data.to_dict()
+        if "name" in changes:
+            name = changes["name"].strip()
+            if not name:
+                raise ApplicationClientError("Give the stage a name")
+            await _check_stage_name(stages_service, company, name, stage.id)
+            changes["name"] = name
+        if "position" in changes:
+            siblings = list(
+                await stages_service.get_many(
+                    m.PipelineStage.business_id == company.id,
+                    m.PipelineStage.id != stage.id,
+                    OrderBy("position", "asc"),
+                    OrderBy("created_at", "asc"),
+                )
+            )
+            siblings.insert(min(changes.pop("position"), len(siblings)), stage)
+            for index, sibling in enumerate(siblings):
+                sibling.position = index
+        for key, value in changes.items():
             setattr(stage, key, value)
         stage = await stages_service.update(stage)
-        deals = await deals_service.get_many(m.Deal.stage_id == stage.id, OrderBy("position", "asc"))
-        all_deals = await deals_service.count(m.Deal.business_id == stage.business_id)
-        return PipelineStage(
-            id=stage.id,
-            name=stage.name,
-            color=stage.color,
-            position=stage.position,
-            progress=len(deals) / all_deals if all_deals else 0,
-            total=float(sum((d.amount or Decimal(0) for d in deals), Decimal(0))),
-            deals=[Deal.from_model(d) for d in deals],
+        deals = await deals_service.get_many(
+            m.Deal.stage_id == stage.id, OrderBy("position", "asc"), OrderBy("created_at", "asc")
         )
+        all_deals = await deals_service.count(m.Deal.business_id == stage.business_id)
+        return _stage_out(stage, list(deals), all_deals)
 
-    @delete("/pipeline/{stage_id:uuid}", operation_id="DeletePipelineStage", guards=[can_delete])
+    @delete("/pipeline/{stage_id:uuid}", operation_id="DeletePipelineStage", guards=[can_manage_stages])
     async def delete_stage(
         self,
         stages_service: NamedDependency[PipelineStageService],
@@ -573,13 +730,40 @@ class PipelineController(Controller):
         current_user: NamedDependency[m.User],
         company: NamedDependency[m.Business],
         stage_id: FromPath[UUID],
+        move_to: Annotated[UUID | None, QueryParameter(name="moveTo")] = None,
     ) -> None:
+        """Remove a stage. If it still has cards, pass `moveTo` (another stage's id) to move them there first;
+        without it the request is refused (409) so no card is ever left without a stage."""
         stage = await get_scoped(stages_service, company, stage_id)
-        if deals := await deals_service.count(m.Deal.stage_id == stage.id):
-            raise ClientException(
-                detail=f"Move or delete the {deals} deal(s) in {stage.name} first", status_code=HTTP_409_CONFLICT
+        cards = list(
+            await deals_service.get_many(
+                m.Deal.stage_id == stage.id, OrderBy("position", "asc"), OrderBy("created_at", "asc")
             )
+        )
+        if cards and move_to is None:
+            raise ClientException(
+                detail=f"{stage.name} still has {len(cards)} lead(s). Move them to another stage first.",
+                status_code=HTTP_409_CONFLICT,
+            )
+        if cards:
+            if move_to == stage.id:
+                raise ApplicationClientError("Pick a different stage to move the leads to")
+            target = await get_scoped(stages_service, company, move_to)  # type: ignore[arg-type]
+            session = deals_service.repository.session
+            position = await _next_position(deals_service, target.id)
+            for offset, card in enumerate(cards):
+                before = history.snapshot(card)
+                card.stage_id, card.stage, card.position = target.id, target, position + offset
+                history.record_changes(session, card, current_user, before, history.snapshot(card))
+            await session.flush()
         await stages_service.delete(stage.id)
+        # Close the gap so positions stay 0..n-1.
+        remaining = await stages_service.get_many(
+            m.PipelineStage.business_id == company.id, OrderBy("position", "asc"), OrderBy("created_at", "asc")
+        )
+        for index, other in enumerate(remaining):
+            other.position = index
+        await stages_service.repository.session.flush()
 
     @post("/pipeline/{stage_id:uuid}/deals", operation_id="CreateDeal", guards=[can_create])
     async def create_deal(
@@ -597,24 +781,44 @@ class PipelineController(Controller):
         session = deals_service.repository.session
         owner = await resolve_user(session, data.owner, stage.business_id) if data.owner else current_user
 
+        consultant = await _consultant(session, data.consultant_id, stage.business_id)
+        tags = list(dict.fromkeys(data.tags))
         if data.contact_id:
             contact = await get_scoped(contacts_service, company, data.contact_id)
             if contact.kind == m.ContactKind.LEAD:
                 contact.lead_status = m.LeadStatus.IN_PIPELINE
+                # Sales person and tags are shared with the lead.
+                if not data.owner and contact.salesperson is not None:
+                    owner = contact.salesperson
+                contact.salesperson_id, contact.salesperson = owner.id, owner
+                tags = tags or list(contact.tags or [])
+                contact.tags = tags
+                # "Consultant By" and the lead's Assigned Owner are the same person.
+                if consultant is not None:
+                    contact.owner_id, contact.owner = consultant.id, consultant
+                elif contact.owner is not None and _can_be_consultant(contact.owner, stage.business_id):
+                    consultant = contact.owner
             if contact.business_id != stage.business_id:
                 raise ApplicationClientError("The contact belongs to a different business than the pipeline")
+            if data.social_media_link is not None:
+                contact.social_media_link = data.social_media_link
+            if data.follow_up_date is not None:
+                contact.follow_up_date = data.follow_up_date
         else:
             contact = m.Contact(
                 business_id=stage.business_id,
-                owner_id=owner.id,
+                owner_id=consultant.id if consultant else None,
                 name=data.name,
-                company_name=data.company,
                 email=data.email,
                 phone=data.phone,
+                social_media_link=data.social_media_link,
+                follow_up_date=data.follow_up_date,
                 kind=m.ContactKind.LEAD,
                 lead_status=m.LeadStatus.IN_PIPELINE,
+                salesperson_id=owner.id,
+                tags=tags,
             )
-            contact.business, contact.owner = stage.business, owner
+            contact.business, contact.owner, contact.salesperson = stage.business, consultant, owner
             contact = await contacts_service.create(contact)
 
         deal = m.Deal(
@@ -624,19 +828,21 @@ class PipelineController(Controller):
             owner_id=owner.id,
             name=data.name,
             amount=Decimal(str(data.amount)) if data.amount is not None else None,
-            tags=data.tags,
+            tags=tags,
             rating=data.rating,
             expected_date=data.date,
             scheduled=data.scheduled,
             position=await _next_position(deals_service, stage.id),
-            social_media_link=data.social_media_link,
         )
         deal.business, deal.contact, deal.owner, deal.stage = stage.business, contact, owner, stage
-        deal.consultant = await _consultant(session, data.consultant_id, stage.business_id)
-        deal.consultant_id = deal.consultant.id if deal.consultant else None
+        deal.consultant, deal.consultant_id = consultant, consultant.id if consultant else None
         deal.university = await _university(session, data.university_id, stage.business_id)
         deal.university_id = deal.university.id if deal.university else None
-        return Deal.from_model(await deals_service.create(deal))
+        await _set_priority_universities(session, contact, data.to_dict(), stage.business_id)
+        deal = await deals_service.create(deal)
+        history.record_created(session, deal, current_user, f"Added to {stage.name}")
+        await session.flush()
+        return Deal.from_model(deal)
 
     @get("/deals/{deal_id:uuid}", operation_id="GetDeal", guards=[can_read])
     async def get_deal(
@@ -655,7 +861,6 @@ class PipelineController(Controller):
         stages_service: NamedDependency[PipelineStageService],
         deals_service: NamedDependency[DealService],
         contacts_service: NamedDependency[ContactService],
-        messages_service: NamedDependency[DealMessageService],
         current_user: NamedDependency[m.User],
         company: NamedDependency[m.Business],
         deal_id: FromPath[UUID],
@@ -665,22 +870,13 @@ class PipelineController(Controller):
         deal = await get_scoped(deals_service, company, deal_id)
         session = deals_service.repository.session
         changes = data.to_dict()
+        before = history.snapshot(deal)
 
         if "stage_id" in changes and changes["stage_id"] != deal.stage_id:
             target = await get_scoped(stages_service, company, changes["stage_id"])
             if target.business_id != deal.business_id:
                 raise ApplicationClientError("A deal can only move to a stage in the same business")
             changes.setdefault("position", await _next_position(deals_service, target.id))
-            # Log the move on the timeline, like the "› Consultation (Stage)" notes in the design.
-            await messages_service.create(
-                m.DealMessage(
-                    deal_id=deal.id,
-                    author_id=current_user.id,
-                    kind=m.DealMessageKind.NOTE,
-                    body=f"Stage changed from {deal.stage.name} to {target.name}",
-                    stage_name=target.name,
-                )
-            )
             deal.stage = target
         if "amount" in changes and changes["amount"] is not None:
             changes["amount"] = Decimal(str(changes["amount"]))
@@ -699,29 +895,161 @@ class PipelineController(Controller):
             for index, sibling in enumerate(siblings):
                 sibling.position = index
 
-        # Contact name, email and phone live on the linked contact.
-        contact_fields = {k: changes.pop(k) for k in ("contact", "email", "phone") if k in changes}
-        if contact_fields:
+        # Contact name, email, phone, social link and follow-up date live on the linked contact (shared with Leads).
+        contact_keys = ("contact", "email", "phone", "social_media_link", "follow_up_date")
+        contact_fields = {k: changes.pop(k) for k in contact_keys if k in changes}
+        universities = {k: changes.pop(k) for k in PRIORITY_UNIVERSITY_IDS if k in changes}
+        if contact_fields or universities:
             if deal.contact is None:
                 deal.contact = await contacts_service.create(
-                    m.Contact(business_id=deal.business_id, owner_id=deal.owner_id, name=deal.name)
+                    m.Contact(
+                        business_id=deal.business_id,
+                        owner_id=deal.consultant_id,
+                        name=deal.name,
+                        kind=m.ContactKind.LEAD,
+                        lead_status=m.LeadStatus.IN_PIPELINE,
+                    )
                 )
                 deal.contact_id = deal.contact.id
             if "contact" in contact_fields:
-                deal.name = deal.contact.name = contact_fields["contact"]
-            if "email" in contact_fields:
-                deal.contact.email = contact_fields["email"]
-            if "phone" in contact_fields:
-                deal.contact.phone = contact_fields["phone"]
+                deal.name = deal.contact.name = contact_fields.pop("contact")
+            for key, value in contact_fields.items():
+                setattr(deal.contact, key, value)
         if "consultant_id" in changes:
-            deal.consultant = await _consultant(session, changes.pop("consultant_id"), deal.business_id)
-            deal.consultant_id = deal.consultant.id if deal.consultant else None
+            consultant_id = changes.pop("consultant_id")
+            if consultant_id != deal.consultant_id:  # a former consultant stays until someone else is picked
+                deal.consultant = await _consultant(session, consultant_id, deal.business_id)
+                deal.consultant_id = deal.consultant.id if deal.consultant else None
+                if deal.contact is not None and deal.contact.kind == m.ContactKind.LEAD:
+                    deal.contact.owner_id, deal.contact.owner = deal.consultant_id, deal.consultant
         if "university_id" in changes:
             deal.university = await _university(session, changes.pop("university_id"), deal.business_id)
             deal.university_id = deal.university.id if deal.university else None
 
+        await _set_priority_universities(session, deal.contact, universities, deal.business_id)
         await apply_changes(deal, changes, deals_service, {"date": "expected_date"})
+        if deal.contact is not None and deal.contact.kind == m.ContactKind.LEAD:
+            # The lead shows the same sales person and tags as its card.
+            deal.contact.salesperson_id, deal.contact.salesperson = deal.owner_id, deal.owner
+            deal.contact.tags = list(deal.tags or [])
+        history.record_changes(session, deal, current_user, before, history.snapshot(deal))
         return DealDetail.from_model(await deals_service.update(deal))
+
+    @get("/deals/{deal_id:uuid}/history", operation_id="ListDealHistory", guards=[can_read])
+    async def list_history(
+        self,
+        deals_service: NamedDependency[DealService],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        deal_id: FromPath[UUID],
+    ) -> list[DealChange]:
+        """The card's change history, newest first. Written by the system on every edit; read-only."""
+        deal = await get_scoped(deals_service, company, deal_id)
+        session = deals_service.repository.session
+        rows = list(
+            (
+                await session.execute(
+                    select(m.ActivityLog)
+                    .where(*history.history_filter(deal.id))
+                    .order_by(m.ActivityLog.created_at.desc(), m.ActivityLog.id.desc())
+                    .limit(500)
+                )
+            ).scalars()
+        )
+        actor_ids = {r.actor_id for r in rows if r.actor_id}
+        actors = (
+            {u.id: u for u in (await session.execute(select(m.User).where(m.User.id.in_(actor_ids)))).scalars()}
+            if actor_ids
+            else {}
+        )
+        return [DealChange.from_model(r, actors.get(r.actor_id)) for r in rows]  # type: ignore[arg-type]
+
+    @get("/follow-ups", operation_id="ListFollowUps", guards=[can_read])
+    async def list_follow_ups(
+        self,
+        deals_service: NamedDependency[DealService],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+    ) -> FollowUps:
+        """The Follow-up tab: pipeline cards whose follow-up date is today or later, in the company's timezone.
+
+        A view of the pipeline, not a copy: each item is a card (`id` = deal id) and stays in its stage.
+        """
+        try:
+            zone = ZoneInfo(company.timezone)
+        except (ZoneInfoNotFoundError, ValueError):
+            zone = ZoneInfo("UTC")
+        today = datetime.now(zone).date()
+        deals = await deals_service.get_many(
+            m.Deal.business_id == company.id,
+            m.Deal.contact.has(m.Contact.follow_up_date >= today),
+            statement=select(m.Deal).join(m.Deal.contact).order_by(m.Contact.follow_up_date, m.Deal.name),
+        )
+        items = [FollowUp.from_model(d) for d in deals]
+        return FollowUps(
+            today=today,
+            timezone=str(zone),
+            due_today=[f for f in items if f.follow_up_date == today],
+            upcoming=[f for f in items if f.follow_up_date > today],
+        )
+
+    @get("/search", operation_id="SearchCrm", guards=[can_read])
+    async def search(
+        self,
+        deals_service: NamedDependency[DealService],
+        contacts_service: NamedDependency[ContactService],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        q: Annotated[str, QueryParameter(min_length=1, max_length=100)],
+    ) -> SearchResults:
+        """The navbar search: pipeline cards, leads not yet in the pipeline, and students.
+
+        Matches name, email, phone and social link. A few results of each kind, best (prefix) matches first.
+        """
+        term = q.strip()
+        if len(term) < 2:
+            return SearchResults(query=term, hits=[])
+        like = "%" + term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        prefix = term.lower() + "%"
+
+        def matches(*columns: Any) -> Any:
+            return or_(*(column.ilike(like, escape="\\") for column in columns))
+
+        contact_columns = (m.Contact.email, m.Contact.phone, m.Contact.social_media_link)
+        deals = await deals_service.get_many(
+            m.Deal.business_id == company.id,
+            or_(m.Deal.name.ilike(like, escape="\\"), m.Deal.contact.has(matches(*contact_columns))),
+            statement=select(m.Deal).order_by(func.lower(m.Deal.name).like(prefix).desc(), m.Deal.name).limit(6),
+        )
+        has_card = exists().where(m.Deal.contact_id == m.Contact.id)
+        contacts = await contacts_service.get_many(
+            m.Contact.business_id == company.id,
+            matches(m.Contact.name, *contact_columns),
+            or_(m.Contact.kind == m.ContactKind.STUDENT, ~has_card),
+            statement=select(m.Contact)
+            .order_by(func.lower(m.Contact.name).like(prefix).desc(), m.Contact.name)
+            .limit(8),
+        )
+        hits = [
+            SearchHit(
+                kind="deal",
+                id=d.id,
+                name=d.name,
+                detail=" · ".join(filter(None, [d.stage.name, d.contact.email if d.contact else None])),
+                deal_id=d.id,
+            )
+            for d in deals
+        ]
+        hits += [
+            SearchHit(
+                kind="lead" if c.kind == m.ContactKind.LEAD else "contact",
+                id=c.id,
+                name=c.name,
+                detail=c.email or c.phone or c.social_media_link,
+            )
+            for c in contacts
+        ]
+        return SearchResults(query=term, hits=hits)
 
     @get("/deals/{deal_id:uuid}/messages", operation_id="ListDealMessages", guards=[can_read])
     async def list_messages(
@@ -868,13 +1196,93 @@ async def _next_position(deals_service: DealService, stage_id: UUID) -> int:
     return (await deals_service.repository.session.execute(statement)).scalar_one()
 
 
-async def _consultant(session: Any, consultant_id: UUID | None, business_id: UUID) -> m.Consultant | None:
+def _stage_out(stage: m.PipelineStage, deals: list[m.Deal], all_deals: int) -> PipelineStage:
+    return PipelineStage(
+        id=stage.id,
+        name=stage.name,
+        color=stage.color,
+        position=stage.position,
+        count=len(deals),
+        progress=len(deals) / all_deals if all_deals else 0,
+        total=float(sum((d.amount or Decimal(0) for d in deals), Decimal(0))),
+        deals=[Deal.from_model(d) for d in deals],
+    )
+
+
+async def _check_stage_name(
+    stages_service: PipelineStageService, company: m.Business, name: str, exclude: UUID | None = None
+) -> None:
+    """Stage names are unique per company (case-insensitive), so the board never shows two "New" columns."""
+    filters: list[Any] = [
+        m.PipelineStage.business_id == company.id,
+        func.lower(m.PipelineStage.name) == name.lower(),
+    ]
+    if exclude is not None:
+        filters.append(m.PipelineStage.id != exclude)
+    if await stages_service.exists(*filters):
+        raise ClientException(detail=f"There is already a stage called {name}", status_code=HTTP_409_CONFLICT)
+
+
+CONSULTANT_ROLES = ("Admin", "Consultant")
+"""Roles that can be a lead's Assigned Owner / a card's "Consultant By", besides the Super Admin."""
+
+
+def _can_be_consultant(user: m.User, business_id: UUID) -> bool:
+    role = user.role_in(business_id)
+    return user.is_superuser or (role is not None and (role.is_system or role.name in CONSULTANT_ROLES))
+
+
+async def _consultant(session: Any, consultant_id: UUID | None, business_id: UUID) -> m.User | None:
+    """ "Consultant By": an active Consultant, Admin or Super Admin of the deal's company."""
     if consultant_id is None:
         return None
-    consultant = await session.get(m.Consultant, consultant_id)
-    if consultant is None or consultant.business_id != business_id:
-        raise ApplicationClientError("Pick a consultant from the same business as the deal")
-    return consultant
+    user = await session.get(m.User, consultant_id)
+    if user is None or not user.is_active or not (user.is_superuser or user.membership(business_id)):
+        raise ApplicationClientError("Pick the consultant from this company's active users")
+    if not _can_be_consultant(user, business_id):
+        raise ApplicationClientError(f"{user.name} is not a Consultant or an Admin in this company")
+    return user
+
+
+async def _lead_owner(session: Any, ref: str | None, business_id: UUID, keep: m.User | None = None) -> m.User | None:
+    """A lead's Assigned Owner (sent as a user id or name). Blank leaves the lead unassigned.
+
+    `keep` is the current owner: saving the form unchanged keeps them even if their role changed since.
+    """
+    if not ref:
+        return None
+    user = await resolve_user(session, ref, business_id)
+    if keep is not None and user.id == keep.id:
+        return user
+    return await _consultant(session, user.id, business_id)
+
+
+PRIORITY_UNIVERSITY_IDS = ("first_university_id", "second_university_id", "third_university_id")
+
+
+async def _set_priority_universities(
+    session: Any, contact: m.Contact | None, changes: dict[str, Any], business_id: UUID
+) -> None:
+    """Take the 1st / 2nd / 3rd priority university ids out of `changes` and set them on the lead.
+
+    Each must be one of the company's universities, and one university can't hold two priorities.
+    """
+    picked = {f: changes.pop(f) for f in PRIORITY_UNIVERSITY_IDS if f in changes}
+    if not picked or contact is None:
+        return
+    final = [picked.get(f, getattr(contact, f)) for f in PRIORITY_UNIVERSITY_IDS]
+    chosen = [u for u in final if u is not None]
+    if len(chosen) != len(set(chosen)):
+        raise ApplicationClientError("Pick a different university for each priority")
+    for field_name, university_id in picked.items():
+        university = await _university(session, university_id, business_id)
+        setattr(contact, field_name, university.id if university else None)
+        setattr(contact, field_name.removesuffix("_id"), university)
+
+
+async def _salesperson(session: Any, user_id: UUID | None, business_id: UUID) -> m.User | None:
+    """A lead's sales person: any active member of the company."""
+    return await resolve_user(session, str(user_id), business_id) if user_id else None
 
 
 async def _university(session: Any, university_id: UUID | None, business_id: UUID) -> m.University | None:
@@ -931,24 +1339,20 @@ async def _send_to_pipeline(
         business_id=company.id,
         stage_id=stage.id,
         contact_id=lead.id,
-        owner_id=lead.owner_id or user.id,
+        owner_id=(lead.salesperson or user).id,
         name=lead.name,
-        tags=[],
-        expected_date=lead.follow_up_date,
+        tags=list(lead.tags or []),
         position=await _next_position(deals_service, stage.id),
     )
-    deal.business, deal.stage, deal.contact, deal.owner = company, stage, lead, lead.owner or user
+    # The lead's sales person (else whoever moves it) is the card's; its Assigned Owner becomes "Consultant By".
+    consultant = lead.owner if lead.owner and _can_be_consultant(lead.owner, company.id) else None
+    lead.salesperson = lead.salesperson or user
+    lead.salesperson_id = lead.salesperson.id
+    deal.business, deal.stage, deal.contact, deal.owner = company, stage, lead, lead.salesperson
+    deal.consultant, deal.consultant_id = consultant, consultant.id if consultant else None
     deal = await deals_service.create(deal)
     session = deals_service.repository.session
-    session.add(
-        m.DealMessage(
-            deal_id=deal.id,
-            author_id=user.id,
-            kind=m.DealMessageKind.NOTE,
-            body="Moved here from Leads",
-            stage_name=stage.name,
-        )
-    )
+    history.record_created(session, deal, user, "Moved here from Leads")
     lead.lead_status = m.LeadStatus.IN_PIPELINE
     await session.flush()
     return deal

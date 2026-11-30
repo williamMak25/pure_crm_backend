@@ -31,6 +31,8 @@ class CurrentUser(CamelizedBaseStruct):
     """Allowed actions per module in `company` (roles are per company)."""
     company: str | None = None
     """The company these permissions apply to (the switcher's selection)."""
+    is_company_super_admin: bool = False
+    """Super Admin of `company` (manages pipeline stages)."""
 
 
 class UserSummary(CamelizedBaseStruct):

@@ -17,6 +17,7 @@ from sqlalchemy import (
     SmallInteger,
     String,
     Text,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, CITEXT
@@ -54,8 +55,11 @@ class Contact(BusinessScopedMixin, UUIDv7AuditBase):
     company_name: Mapped[str | None] = mapped_column(String(200), default=None)
     email: Mapped[str | None] = mapped_column(CITEXT, default=None)
     phone: Mapped[str | None] = mapped_column(String(50), default=None)
+    social_media_link: Mapped[str | None] = mapped_column(String(300), default=None)
+    """Leads and pipeline cards show this in place of the company (kept in `company_name` for old records)."""
     customer_type: Mapped[str | None] = mapped_column(String(50), default=None)
     follow_up_date: Mapped[date | None] = mapped_column(Date, default=None)
+    """Shared by the lead and its pipeline card; the Follow-up tab reads it from here."""
     notes: Mapped[str | None] = mapped_column(Text, default=None)
     status: Mapped[ContactStatus] = mapped_column(
         pg_enum(ContactStatus, "contact_status"),
@@ -68,8 +72,29 @@ class Contact(BusinessScopedMixin, UUIDv7AuditBase):
     )
     lead_status: Mapped[LeadStatus | None] = mapped_column(pg_enum(LeadStatus, "lead_status"), default=None)
     """Leads only. "In Pipeline" once it has a deal on the pipeline."""
+    salesperson_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("user_account.id", ondelete="SET NULL"), index=True, default=None
+    )
+    """Leads: the sales person, which becomes (and stays in sync with) the card's "Saleperson"."""
+    tags: Mapped[list[str]] = mapped_column(ARRAY(String(50)), default=list, server_default="{}")
+    """Leads: tags, shared with the pipeline card."""
+    first_university_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("university.id", ondelete="SET NULL"), default=None
+    )
+    second_university_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("university.id", ondelete="SET NULL"), default=None
+    )
+    third_university_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("university.id", ondelete="SET NULL"), default=None
+    )
+    """The student's 1st, 2nd and 3rd priority universities, shared by the lead and its pipeline card.
+    The card's own `university` is the one finally selected."""
 
-    owner: Mapped[User | None] = relationship(lazy="joined")
+    owner: Mapped[User | None] = relationship(lazy="joined", foreign_keys=[owner_id])
+    salesperson: Mapped[User | None] = relationship(lazy="joined", foreign_keys=[salesperson_id])
+    first_university: Mapped[University | None] = relationship(lazy="joined", foreign_keys=[first_university_id])
+    second_university: Mapped[University | None] = relationship(lazy="joined", foreign_keys=[second_university_id])
+    third_university: Mapped[University | None] = relationship(lazy="joined", foreign_keys=[third_university_id])
 
 
 class PipelineStage(BusinessScopedMixin, UUIDv7AuditBase):
@@ -105,22 +130,21 @@ class Deal(BusinessScopedMixin, UUIDv7AuditBase):
     scheduled: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     position: Mapped[int] = mapped_column(Integer, default=0)
     consultant_id: Mapped[UUID | None] = mapped_column(
-        ForeignKey("consultant.id", ondelete="SET NULL"), index=True, default=None
+        ForeignKey("user_account.id", ondelete="SET NULL"), index=True, default=None
     )
+    """"Consultant By": a member of the company (not a Consultants tab record)."""
     university_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("university.id", ondelete="SET NULL"), index=True, default=None
     )
-    """"Consultant By" on the pipeline detail."""
-    social_media_link: Mapped[str | None] = mapped_column(String(300), default=None)
     opened_at: Mapped[datetime] = mapped_column(
         DateTimeUTC(timezone=True), default=func.now(), server_default=func.now()
     )
     """"Created On": when the opportunity started. Editable, unlike created_at."""
 
     contact: Mapped[Contact | None] = relationship(lazy="joined")
-    owner: Mapped[User | None] = relationship(lazy="joined")
+    owner: Mapped[User | None] = relationship(lazy="joined", foreign_keys=[owner_id])
     """The "Saleperson"."""
-    consultant: Mapped[Consultant | None] = relationship(lazy="joined")
+    consultant: Mapped[User | None] = relationship(lazy="joined", foreign_keys=[consultant_id])
     stage: Mapped[PipelineStage] = relationship(lazy="joined", innerjoin=True)
     university: Mapped[University | None] = relationship(lazy="joined")
     """The one university picked for this lead (pipeline detail → University)."""
@@ -190,3 +214,16 @@ class Consultant(BusinessScopedMixin, UUIDv7AuditBase):
     status: Mapped[RecordStatus] = mapped_column(
         pg_enum(RecordStatus, "record_status"), default=RecordStatus.ACTIVE, server_default=RecordStatus.ACTIVE.value
     )
+
+
+class SavedFilter(BusinessScopedMixin, UUIDv7AuditBase):
+    """A user's saved search ("Favorites") on a list page, e.g. the pipeline. Private to that user."""
+
+    __tablename__ = "saved_filter"
+    __table_args__ = (UniqueConstraint("user_id", "business_id", "page", "name", name="uq_saved_filter_name"),)
+
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("user_account.id", ondelete="CASCADE"), index=True)
+    page: Mapped[str] = mapped_column(String(30))
+    name: Mapped[str] = mapped_column(String(80))
+    query: Mapped[str] = mapped_column(String(2000))
+    """The page's URL query string (filters, grouping, view), applied as is."""

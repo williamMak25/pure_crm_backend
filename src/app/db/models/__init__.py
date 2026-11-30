@@ -6,6 +6,7 @@ from app.db.models._crm import (
     DealActivity,
     DealMessage,
     PipelineStage,
+    SavedFilter,
     University,
 )
 from app.db.models._enums import (
@@ -34,6 +35,7 @@ from app.db.models._enums import (
     TransactionStatus,
     Visibility,
 )
+from app.db.models._files import StoredFile
 from app.db.models._finance import FinanceAccount, FinanceCategory, FinanceTransaction, IncomeExpense
 from app.db.models._hr import Attendance, Department, Employee, LeaveRequest, LeaveType, PayrollRecord
 from app.db.models._invoices import Invoice, InvoiceEvent, Payment
@@ -44,7 +46,6 @@ from app.db.models._projects import (
     ChecklistItem,
     Task,
     TaskActivity,
-    TaskAttachment,
     TaskComment,
     TaskList,
     task_member,
@@ -114,7 +115,8 @@ __all__ = (
     "SecuritySettings",
     "Task",
     "TaskActivity",
-    "TaskAttachment",
+    "StoredFile",
+    "SavedFilter",
     "TaskComment",
     "TaskList",
     "TransactionStatus",
