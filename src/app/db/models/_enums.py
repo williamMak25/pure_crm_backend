@@ -44,12 +44,13 @@ class ContactKind(StrEnum):
 
 
 class LeadStatus(StrEnum):
-    """Leads tab. Setting "New" sends the lead to the pipeline, after which it reads "In Pipeline"."""
+    """Leads tab. "Convert to Opportunity" makes a lead Qualified (it gets a pipeline card); marking the card
+    Won or Lost on the pipeline sets Won / Lost. Unqualified (and Lost) leads are kept off the pipeline."""
 
+    QUALIFIED = "Qualified"
+    UNQUALIFIED = "Unqualified"
     OPEN = "Open"
-    CONTACTED = "Contacted"
-    NEW = "New"
-    IN_PIPELINE = "In Pipeline"
+    WON = "Won"
     LOST = "Lost"
 
 

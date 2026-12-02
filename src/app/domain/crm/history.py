@@ -26,13 +26,14 @@ FIELDS = {
     "follow_up_date": "Follow-up date",
     "expected_date": "Expected closing",
     "stage": "Stage",
+    "status": "Status",
     "owner": "Sales person",
     "consultant": "Consultant",
     "university": "Selected university",
     "first_university": "1st priority university",
     "second_university": "2nd priority university",
     "third_university": "3rd priority university",
-    "tags": "Tags",
+    "tags": "Campaign ID",
     "rating": "Priority",
     "amount": "Amount",
     "opened_at": "Created on",
@@ -53,6 +54,7 @@ def snapshot(deal: m.Deal) -> Snapshot:
         "follow_up_date": contact.follow_up_date.isoformat() if contact and contact.follow_up_date else None,
         "expected_date": deal.expected_date.isoformat() if deal.expected_date else None,
         "stage": deal.stage.name if deal.stage else None,
+        "status": _lead_status(contact),
         "owner": deal.owner.name if deal.owner else None,
         "consultant": deal.consultant.name if deal.consultant else None,
         "university": deal.university.name if deal.university else None,
@@ -66,6 +68,12 @@ def snapshot(deal: m.Deal) -> Snapshot:
         # Minutes: the form edits "Created On" to the minute.
         "opened_at": deal.opened_at.replace(second=0, microsecond=0).isoformat() if deal.opened_at else None,
     }
+
+
+def _lead_status(contact: m.Contact | None) -> str | None:
+    if contact is None or contact.kind != m.ContactKind.LEAD or contact.lead_status is None:
+        return None
+    return contact.lead_status.value
 
 
 def record_changes(
@@ -100,6 +108,21 @@ def record_created(session: AsyncSession, deal: m.Deal, actor: m.User, label: st
             action="create",
             title=label,
             data={"label": label, "to": deal.stage.name if deal.stage else None},
+        )
+    )
+
+
+def record_activity(session: AsyncSession, deal: m.Deal, actor: m.User, label: str, detail: str) -> None:
+    """A planned activity in the Log Note tab, e.g. "Call planned" / "Follow up · due 30 Nov · Aye Aye"."""
+    session.add(
+        m.ActivityLog(
+            business_id=deal.business_id,
+            actor_id=actor.id,
+            entity_type=ENTITY,
+            entity_id=deal.id,
+            action="activity",
+            title=label,
+            data={"label": label, "to": detail},
         )
     )
 

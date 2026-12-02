@@ -58,7 +58,7 @@ async def test_social_media_link_is_validated_and_shared(client: AsyncTestClient
     link = "https://www.facebook.com/profile.php?id=100012345"
     lead = (await client.post("/api/crm/leads", json={"name": unique("Linked"), "socialMediaLink": link})).json()
     assert lead["socialMediaLink"] == link
-    moved = (await client.patch(f"/api/crm/leads/{lead['id']}", json={"status": "New"})).json()
+    moved = (await client.patch(f"/api/crm/leads/{lead['id']}", json={"status": "Qualified"})).json()
 
     # The card reads the lead's link; editing it on the card updates the lead.
     detail = (await client.get(f"/api/crm/deals/{moved['dealId']}")).json()
@@ -175,7 +175,7 @@ async def test_consultant_must_be_a_company_member(client: AsyncTestClient[Lites
     assert refused.status_code == 400  # Test Consultant is not a member of GPM
     card = (await client.post(f"/api/crm/pipeline/{stages[0]['id']}/deals", json={"name": unique("Y")})).json()
     not_a_user = await client.patch(f"/api/crm/deals/{card['id']}", json={"consultantId": old_record["id"]})
-    assert not_a_user.status_code == 400  # Consultants tab records aren't users
+    assert not_a_user.status_code == 400  # a Consultants tab record's id is not a user id
     await client.delete(f"/api/crm/deals/{card['id']}")
 
 
@@ -186,14 +186,14 @@ async def test_lead_owner_is_the_cards_consultant(client: AsyncTestClient[Litest
 
     # Only Consultants, Admins and the Super Admin can own a lead; blank leaves it unassigned.
     refused = await client.post("/api/crm/leads", json={"name": "X", "owner": manager["id"]})
-    assert refused.status_code == 400 and "not a Consultant or an Admin" in refused.text
+    assert refused.status_code == 400 and "not a consultant" in refused.text
     unassigned = (await client.post("/api/crm/leads", json={"name": unique("Unassigned")})).json()
     assert unassigned["owner"] is None
     lead = (await client.post("/api/crm/leads", json={"name": unique("Owned"), "owner": consultant["id"]})).json()
     assert lead["owner"] == "Test Consultant"
 
     # Sent to the pipeline: the owner is "Consultant By", the person moving it the sales person.
-    moved = (await client.patch(f"/api/crm/leads/{lead['id']}", json={"status": "New"})).json()
+    moved = (await client.patch(f"/api/crm/leads/{lead['id']}", json={"status": "Qualified"})).json()
     card = (await client.get(f"/api/crm/deals/{moved['dealId']}")).json()
     assert card["consultant"]["name"] == "Test Consultant" and card["owner"]["name"] == "Test Admin"
 
@@ -231,11 +231,14 @@ async def test_follow_ups_are_a_view_of_the_pipeline(client: AsyncTestClient[Lit
     assert follow_ups["today"] == day.isoformat() and follow_ups["timezone"] == "Asia/Yangon"
     today_ids = {f["id"] for f in follow_ups["dueToday"]}
     upcoming_ids = {f["id"] for f in follow_ups["upcoming"]}
+    overdue_ids = {f["id"] for f in follow_ups["overdue"]}
     assert cards["today"]["id"] in today_ids and cards["today"]["id"] not in upcoming_ids
     assert cards["later"]["id"] in upcoming_ids
-    assert not {cards["past"]["id"], cards["none"]["id"]} & (today_ids | upcoming_ids)
+    assert cards["past"]["id"] in overdue_ids and cards["past"]["id"] not in today_ids | upcoming_ids
+    assert cards["none"]["id"] not in today_ids | upcoming_ids | overdue_ids
     item = next(f for f in follow_ups["upcoming"] if f["id"] == cards["later"]["id"])
     assert item["stageId"] == stages[0]["id"] and item["followUpDate"] == dates["later"]
+    assert item["kind"] == "follow-up" and item["dueDate"] == dates["later"]
 
     # Moving the card keeps its follow-up; it is still one card, now in the new stage.
     await client.patch(f"/api/crm/deals/{cards['later']['id']}", json={"stageId": stages[1]["id"], "position": 0})
@@ -264,7 +267,7 @@ async def test_navbar_search(client: AsyncTestClient[Litestar]) -> None:
     await login(client, ADMIN)
     tag = unique("Zarni").split()[-1]
     lead = (await client.post("/api/crm/leads", json={"name": f"Open {tag}", "email": f"{tag}@example.com"})).json()
-    in_pipeline = (await client.post("/api/crm/leads", json={"name": f"Piped {tag}", "status": "New"})).json()
+    in_pipeline = (await client.post("/api/crm/leads", json={"name": f"Piped {tag}", "status": "Qualified"})).json()
     student = (await client.post("/api/crm/contacts", json={"name": f"Student {tag}"})).json()
 
     results = (await client.get("/api/crm/search", params={"q": tag})).json()
@@ -313,7 +316,7 @@ async def test_lead_form_fields_follow_the_card(client: AsyncTestClient[Litestar
     assert other.status_code == 400
 
     # Convert to opportunity: the card gets the lead's sales person, tags and priorities.
-    moved = (await client.patch(f"/api/crm/leads/{body['id']}", json={"status": "New"})).json()
+    moved = (await client.patch(f"/api/crm/leads/{body['id']}", json={"status": "Qualified"})).json()
     card = (await client.get(f"/api/crm/deals/{moved['dealId']}")).json()
     assert card["owner"]["name"] == "Test Sales" and card["tags"] == ["Ads", "KS2711"]
     assert card["secondUniversity"]["id"] == unis[1]["id"]
@@ -330,7 +333,7 @@ async def test_lead_form_fields_follow_the_card(client: AsyncTestClient[Litestar
     card = (await client.get(f"/api/crm/deals/{card['id']}")).json()
     assert card["tags"] == ["Event"] and card["firstUniversity"] is None
     labels = {c["label"] for c in (await client.get(f"/api/crm/deals/{card['id']}/history")).json()}
-    assert {"3rd priority university", "1st priority university", "Sales person", "Tags"} <= labels
+    assert {"3rd priority university", "1st priority university", "Sales person", "Campaign ID"} <= labels
 
     lost = (await client.patch(f"/api/crm/leads/{body['id']}", json={"status": "Lost"})).json()
     assert lost["status"] == "Lost"

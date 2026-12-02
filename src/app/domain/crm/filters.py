@@ -45,12 +45,31 @@ MEASURES = ("count", "amount", "priority")
 NONE = "none"
 
 
+HIDDEN_LEAD_STATUSES = (m.LeadStatus.UNQUALIFIED, m.LeadStatus.LOST)
+
+
+def on_board() -> Any:
+    """Cards of Unqualified or Lost leads are kept off the pipeline, its chart and the Follow-up tab."""
+    return ~m.Deal.contact.has(m.Contact.lead_status.in_(HIDDEN_LEAD_STATUSES))
+
+
 def company_today(company: m.Business) -> tuple[date, ZoneInfo]:
     try:
         zone = ZoneInfo(company.timezone)
     except (ZoneInfoNotFoundError, ValueError):
         zone = ZoneInfo("UTC")
     return datetime.now(zone).date(), zone
+
+
+def platform_condition(link: Any, platforms: list[str]) -> Any:
+    """`link` (a social media link column) is on one of `platforms` (keys of PLATFORMS, "other" or "none")."""
+    known = [or_(*(link.ilike(f"%://{h}%") | link.ilike(f"%.{h}%") for h in hosts)) for _, hosts in PLATFORMS.values()]
+    parts = [known[list(PLATFORMS).index(p)] for p in platforms if p in PLATFORMS]
+    if "other" in platforms:
+        parts.append(and_(link.is_not(None), *(~k for k in known)))
+    if NONE in platforms:
+        parts.append(link.is_(None))
+    return or_(*parts)
 
 
 def platform_of(link: str | None) -> str:
@@ -121,7 +140,7 @@ class DealFilters:
 
     def conditions(self, company: m.Business, user: m.User) -> list[Any]:
         today, zone = company_today(company)
-        where: list[Any] = [m.Deal.business_id == company.id]
+        where: list[Any] = [m.Deal.business_id == company.id, on_board()]
 
         def person(column: Any, values: list[str]) -> Any:
             ids = [user.id if v == "me" else UUID(v) for v in values if v != NONE]
@@ -160,17 +179,8 @@ class DealFilters:
         if self.priority:
             where.append(m.Deal.rating >= self.priority)
         if self.platform:
-            link = m.Contact.social_media_link
-            known = [
-                or_(*(link.ilike(f"%://{h}%") | link.ilike(f"%.{h}%") for h in hosts))
-                for _, hosts in PLATFORMS.values()
-            ]
-            parts = [contact(known[list(PLATFORMS).index(p)]) for p in self.platform if p in PLATFORMS]
-            if "other" in self.platform:
-                parts.append(contact(and_(link.is_not(None), *(~k for k in known))))
-            if NONE in self.platform:
-                parts.append(or_(m.Deal.contact_id.is_(None), contact(link.is_(None))))
-            where.append(or_(*parts))
+            on_platform = contact(platform_condition(m.Contact.social_media_link, self.platform))
+            where.append(or_(on_platform, m.Deal.contact_id.is_(None)) if NONE in self.platform else on_platform)
         if self.follow_up:
             due = m.Contact.follow_up_date
             options = {

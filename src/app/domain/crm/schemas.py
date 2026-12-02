@@ -88,8 +88,8 @@ class ContactUpdate(CamelizedBaseStruct, omit_defaults=True):
 
 
 # ---------- Leads ----------
-LEAD_INPUT_STATUSES = (m.LeadStatus.OPEN, m.LeadStatus.CONTACTED, m.LeadStatus.NEW, m.LeadStatus.LOST)
-"""Statuses people pick. "In Pipeline" is set by the system once the lead has a deal."""
+LEAD_INPUT_STATUSES = (m.LeadStatus.OPEN, m.LeadStatus.QUALIFIED, m.LeadStatus.UNQUALIFIED, m.LeadStatus.LOST)
+"""Statuses people pick on a lead. Qualified converts it to an opportunity; Won is set from the pipeline."""
 
 
 class Lead(CamelizedBaseStruct):
@@ -112,7 +112,7 @@ class Lead(CamelizedBaseStruct):
     status: m.LeadStatus
     notes: str | None
     deal_id: UUID | None
-    """The pipeline card, once the lead is "In Pipeline"."""
+    """The pipeline card, once the lead has been converted to an opportunity."""
     stage: str | None
     """Its pipeline stage."""
     first_university: Ref | None
@@ -144,7 +144,7 @@ class Lead(CamelizedBaseStruct):
 
 
 class LeadCreate(CamelizedBaseStruct):
-    """New lead. With status "New" it goes straight into the pipeline's New stage."""
+    """New lead. With status "Qualified" it goes straight into the pipeline's New stage."""
 
     name: Name
     social_media_link: SocialLink | None = None
@@ -163,7 +163,7 @@ class LeadCreate(CamelizedBaseStruct):
 
 
 class LeadUpdate(CamelizedBaseStruct, omit_defaults=True):
-    """Setting `status` to "New" sends the lead into the pipeline's New stage."""
+    """Setting `status` to "Qualified" converts the lead: its card goes into the pipeline's New stage."""
 
     name: Name | msgspec.UnsetType = msgspec.UNSET
     social_media_link: SocialLink | None | msgspec.UnsetType = msgspec.UNSET
@@ -236,6 +236,8 @@ class Consultant(CamelizedBaseStruct):
     business: str
     business_id: UUID
     status: m.RecordStatus
+    user_id: UUID | None
+    """The company member picked as "Consultant By"."""
 
     @classmethod
     def from_model(cls, c: m.Consultant) -> Consultant:
@@ -249,6 +251,7 @@ class Consultant(CamelizedBaseStruct):
             business=c.business.name,
             business_id=c.business_id,
             status=c.status,
+            user_id=c.user_id,
         )
 
 
@@ -365,6 +368,8 @@ class DealDetail(Deal):
     second_university: Ref | None
     third_university: Ref | None
     """The lead's priority universities."""
+    status: m.LeadStatus | None
+    """The lead's status (Qualified, Won, Lost...). None when the card's contact is not a lead."""
 
     @classmethod
     def from_model(cls, d: m.Deal) -> DealDetail:  # type: ignore[override]
@@ -380,6 +385,7 @@ class DealDetail(Deal):
             opened_at=d.opened_at,
             university=Ref(id=d.university.id, name=d.university.name) if d.university else None,
             **(priority_universities(d.contact) if d.contact else dict.fromkeys(PRIORITY_UNIVERSITIES)),
+            status=d.contact.lead_status if d.contact and d.contact.kind == m.ContactKind.LEAD else None,
         )
 
 
@@ -432,6 +438,8 @@ class DealUpdate(CamelizedBaseStruct, omit_defaults=True):
     second_university_id: UUID | None | msgspec.UnsetType = msgspec.UNSET
     third_university_id: UUID | None | msgspec.UnsetType = msgspec.UNSET
     """The lead's priority universities (saved on the lead)."""
+    status: m.LeadStatus | msgspec.UnsetType = msgspec.UNSET
+    """"Mark Won" / "Mark Lost" (the lead follows), or Qualified to reopen. Won moves the card to the Won stage."""
 
 
 # ---------- Deal timeline ----------
@@ -541,35 +549,45 @@ class DealChange(CamelizedBaseStruct):
 
 # ---------- Follow-up tab ----------
 class FollowUp(CamelizedBaseStruct):
-    """A pipeline card with a follow-up date. Not a separate record: `id` is the deal's."""
+    """A pipeline card's follow-up date, or one of its open planned activities, with its due date.
 
+    Not a separate record: `id` is the deal's. `kind` is "follow-up" or "activity" (then `activity` is set).
+    """
+
+    kind: str
     id: UUID
     name: str
     stage_id: UUID
     stage_name: str
     stage_color: str
-    follow_up_date: dt.date
+    due_date: dt.date
+    follow_up_date: dt.date | None
     email: str | None
     phone: str | None
     social_media_link: str | None
     owner: UserSummary | None
     consultant: Ref | None
+    activity: DealActivity | None = None
 
     @classmethod
-    def from_model(cls, d: m.Deal) -> FollowUp:
+    def from_model(cls, d: m.Deal, activity: m.DealActivity | None = None) -> FollowUp:
         contact = d.contact
+        follow_up_date = contact.follow_up_date if contact else None
         return cls(
+            kind="activity" if activity else "follow-up",
             id=d.id,
             name=d.name,
             stage_id=d.stage_id,
             stage_name=d.stage.name,
             stage_color=d.stage.color,
-            follow_up_date=contact.follow_up_date,  # type: ignore[union-attr,arg-type]
+            due_date=activity.due_date if activity else follow_up_date,  # type: ignore[arg-type]
+            follow_up_date=follow_up_date,
             email=contact.email if contact else None,
             phone=contact.phone if contact else None,
             social_media_link=contact.social_media_link if contact else None,
             owner=UserSummary.from_user(d.owner, d.business_id) if d.owner else None,
             consultant=Ref(id=d.consultant.id, name=d.consultant.name) if d.consultant else None,
+            activity=DealActivity.from_model(activity) if activity else None,
         )
 
 
@@ -577,8 +595,44 @@ class FollowUps(CamelizedBaseStruct):
     today: dt.date
     """Today in the company's timezone."""
     timezone: str
+    overdue: list[FollowUp]
+    """Due before today and not done."""
     due_today: list[FollowUp]
     upcoming: list[FollowUp]
+
+
+# ---------- CRM people ----------
+class CrmPerson(UserSummary):
+    """A company member in the CRM pickers."""
+
+    consultant: bool = False
+    """Can be a lead's Assigned Owner / a card's "Consultant By"."""
+    can_sign_in: bool = True
+    """False for sales people and consultants added by name only (CRM), until they get a real account."""
+
+
+class SalespersonCreate(CamelizedBaseStruct):
+    """ "New sales person": just a name. They join the company (Staff role) without sign-in."""
+
+    name: Name
+
+
+# ---------- Leads list filters ----------
+class FacetValue(CamelizedBaseStruct):
+    value: str
+    """An id, a status, a Campaign ID, a follow-up bucket, or "none"."""
+    label: str
+    count: int
+
+
+class LeadFacets(CamelizedBaseStruct):
+    """The values offered by the Leads table's column filters, with how many leads have each."""
+
+    status: list[FacetValue]
+    salesperson: list[FacetValue]
+    campaign: list[FacetValue]
+    follow_up: list[FacetValue]
+    platform: list[FacetValue]
 
 
 # ---------- Navbar search ----------

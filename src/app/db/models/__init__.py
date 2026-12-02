@@ -1,4 +1,13 @@
-from app.db.models._accounts import ActivityLog, Membership, RefreshToken, Role, RolePermission, User, user_business
+from app.db.models._accounts import (
+    ActivityLog,
+    Membership,
+    Notification,
+    RefreshToken,
+    Role,
+    RolePermission,
+    User,
+    user_business,
+)
 from app.db.models._crm import (
     Consultant,
     Contact,
@@ -56,6 +65,7 @@ __all__ = (
     "ContactKind",
     "LeadStatus",
     "Membership",
+    "Notification",
     "task_member",
     "ActivityKind",
     "DealActivity",

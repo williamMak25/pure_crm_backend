@@ -8,21 +8,31 @@ from datetime import date as dt_date
 from decimal import Decimal
 from typing import Annotated, Any
 from uuid import UUID
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from advanced_alchemy.filters import OrderBy
+from advanced_alchemy.filters import LimitOffset, OrderBy
 from litestar import Controller, Request, delete, get, patch, post
 from litestar.di import NamedDependency, Provide
 from litestar.exceptions import ClientException, NotFoundException
 from litestar.params import FromPath, FromQuery, JSONBody, QueryParameter
 from litestar.status_codes import HTTP_409_CONFLICT
-from sqlalchemy import exists, func, or_, select
+from sqlalchemy import String, cast, exists, func, or_, select
 
 from app.db import models as m
 from app.domain.accounts.guards import requires_company_super_admin, requires_permission
+from app.domain.accounts.members import add_member
 from app.domain.accounts.schemas import UserSummary
 from app.domain.crm import history
-from app.domain.crm.filters import MEASURES, DealFilters, company_today, totals
+from app.domain.crm.filters import (
+    MEASURES,
+    NONE,
+    PLATFORMS,
+    DealFilters,
+    company_today,
+    on_board,
+    platform_condition,
+    platform_of,
+    totals,
+)
 from app.domain.crm.schemas import (
     LEAD_INPUT_STATUSES,
     Consultant,
@@ -31,6 +41,7 @@ from app.domain.crm.schemas import (
     Contact,
     ContactCreate,
     ContactUpdate,
+    CrmPerson,
     Deal,
     DealActivity,
     DealActivityCreate,
@@ -42,12 +53,15 @@ from app.domain.crm.schemas import (
     DealMessageCreate,
     DealStats,
     DealUpdate,
+    FacetValue,
     FollowUp,
     FollowUps,
     Lead,
     LeadCreate,
+    LeadFacets,
     LeadUpdate,
     PipelineStage,
+    SalespersonCreate,
     SavedFilter,
     SavedFilterCreate,
     SearchHit,
@@ -76,6 +90,7 @@ from app.domain.crm.services import (
     provide_stage_service,
     provide_university_service,
 )
+from app.domain.notifications.controllers import notify
 from app.domain.organization.scope import (
     ListQuery,
     company_members,
@@ -204,7 +219,7 @@ class ContactController(Controller):
 
 
 class LeadController(Controller):
-    """The Leads tab. Setting a lead to "New" puts it on the pipeline's New stage ("In Pipeline")."""
+    """The Leads tab. Converting a lead (status Qualified) puts it on the pipeline's New stage."""
 
     path = "/crm/leads"
     tags = ["CRM"]
@@ -222,19 +237,83 @@ class LeadController(Controller):
         deals_service: NamedDependency[DealService],
         company: NamedDependency[m.Business],
         list_query: NamedDependency[ListQuery],
+        request: Request[m.User, Any, Any],
     ) -> Paginated[Lead]:
-        """The company's leads. Filter with `status` (Open, Contacted, New, In Pipeline, Lost) and `search`."""
-        items, total = await list_scoped(
-            contacts_service,
-            company,
-            list_query,
-            search=[m.Contact.name, m.Contact.email, m.Contact.phone, m.Contact.social_media_link],
-            status_enum=m.LeadStatus,
-            status_column=m.Contact.lead_status,
-            where=[m.Contact.kind == m.ContactKind.LEAD],
+        """The company's leads. `search` matches name, email, phone and social link.
+
+        Column filters (repeat a parameter for several values, as in Excel): `status`, `salesperson`
+        (user ids or `none`), `campaign` (Campaign IDs or `none`), `followUp` (`overdue`, `today`,
+        `upcoming`, `none`) and `platform`. `sort` is `name`, `followUpDate`, `status`, `salesperson` or
+        `created`, with a leading `-` for descending (default `-created`).
+        """
+        params = request.query_params
+        filters = [m.Contact.business_id == company.id, *_lead_conditions(params, company)]
+        if list_query.search:
+            like = "%" + list_query.search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            columns = (m.Contact.name, m.Contact.email, m.Contact.phone, m.Contact.social_media_link)
+            filters.append(or_(*(c.ilike(like, escape="\\") for c in columns)))
+        items, total = await contacts_service.get_many_and_count(
+            *filters,
+            LimitOffset(limit=list_query.page_size, offset=list_query.offset),
+            statement=select(m.Contact).order_by(*_lead_order(params.get("sort") or "-created")),
         )
         deals = await _deals_by_contact(deals_service, [c.id for c in items])
         return page_of([Lead.from_model(c, deals.get(c.id)) for c in items], total, list_query)
+
+    @get("/facets", operation_id="ListLeadFacets", guards=[can_read])
+    async def lead_facets(
+        self,
+        contacts_service: NamedDependency[ContactService],
+        company: NamedDependency[m.Business],
+    ) -> LeadFacets:
+        """The values the Leads table's column filters offer, each with its number of leads."""
+        session = contacts_service.repository.session
+        rows = (
+            await session.execute(
+                select(
+                    m.Contact.lead_status,
+                    m.Contact.salesperson_id,
+                    m.Contact.tags,
+                    m.Contact.follow_up_date,
+                    m.Contact.social_media_link,
+                ).where(m.Contact.business_id == company.id, m.Contact.kind == m.ContactKind.LEAD)
+            )
+        ).all()
+        today, _ = company_today(company)
+        status: dict[str, int] = defaultdict(int)
+        people: dict[str, int] = defaultdict(int)
+        campaigns: dict[str, int] = defaultdict(int)
+        due: dict[str, int] = defaultdict(int)
+        platforms: dict[str, int] = defaultdict(int)
+        for lead_status, salesperson_id, tags, follow_up, link in rows:
+            status[str(lead_status or m.LeadStatus.OPEN)] += 1
+            people[str(salesperson_id) if salesperson_id else NONE] += 1
+            for tag in tags or [NONE]:
+                campaigns[tag] += 1
+            due[_follow_up_bucket(follow_up, today)] += 1
+            platforms[platform_of(link)] += 1
+        ids = [UUID(k) for k in people if k != NONE]
+        names = (
+            {str(u.id): u.name for u in (await session.scalars(select(m.User).where(m.User.id.in_(ids)))).unique()}
+            if ids
+            else {}
+        )
+
+        def facet(counts: dict[str, int], labels: dict[str, str], order: list[str] | None = None) -> list[FacetValue]:
+            keys = order if order is not None else sorted(counts, key=lambda k: (k == NONE, labels.get(k, k).lower()))
+            return [FacetValue(value=k, label=labels.get(k, k), count=counts[k]) for k in keys if counts.get(k)]
+
+        return LeadFacets(
+            status=facet(status, {}, [s.value for s in m.LeadStatus]),
+            salesperson=facet(people, {**names, NONE: "No salesperson"}),
+            campaign=facet(campaigns, {NONE: "No Campaign ID"}),
+            follow_up=facet(due, FOLLOW_UP_LABELS, list(FOLLOW_UP_LABELS)),
+            platform=facet(
+                platforms,
+                {**{k: v[0] for k, v in PLATFORMS.items()}, "other": "Other site", NONE: "No link"},
+                [*PLATFORMS, "other", NONE],
+            ),
+        )
 
     @post(operation_id="CreateLead", guards=[can_create])
     async def create_lead(
@@ -253,7 +332,7 @@ class LeadController(Controller):
             business_id=company.id,
             owner_id=owner.id if owner else None,
             kind=m.ContactKind.LEAD,
-            lead_status=m.LeadStatus.OPEN if data.status == m.LeadStatus.NEW else data.status,
+            lead_status=m.LeadStatus.OPEN if data.status == m.LeadStatus.QUALIFIED else data.status,
             name=data.name,
             social_media_link=data.social_media_link,
             email=data.email,
@@ -268,7 +347,7 @@ class LeadController(Controller):
         await _set_priority_universities(session, lead, data.to_dict(), company.id)
         lead = await contacts_service.create(lead)
         deal = None
-        if data.status == m.LeadStatus.NEW:
+        if data.status == m.LeadStatus.QUALIFIED:
             deal = await _send_to_pipeline(lead, company, current_user, deals_service, stages_service)
         return Lead.from_model(lead, deal)
 
@@ -294,18 +373,18 @@ class LeadController(Controller):
         lead_id: FromPath[UUID],
         data: JSONBody[LeadUpdate],
     ) -> Lead:
-        """Edit a lead. Changing the status to "New" moves it into the pipeline (once).
+        """Edit a lead. "Qualified" (Convert to Opportunity) puts it on the pipeline (once).
 
-        Name, email, phone, social link and follow-up date are shared with the lead's pipeline card,
-        so changing them here shows up in the card's change history too.
+        Unqualified and Lost take its card off the pipeline; Qualified brings it back. Name, email, phone,
+        social link, follow-up date and status are shared with the card, so changes show in its history too.
         """
         lead = await get_scoped(contacts_service, company, lead_id, m.Contact.kind == m.ContactKind.LEAD)
         changes = data.to_dict()
         status = changes.pop("status", None)
-        if status is not None:
-            _check_lead_status(status)
         session = contacts_service.repository.session
         cards = list(await deals_service.get_many(m.Deal.contact_id == lead.id))
+        if status is not None:
+            _check_lead_status(status, has_card=bool(cards))
         before = {card.id: history.snapshot(card) for card in cards}
         if "owner" in changes:
             ref = changes.pop("owner")
@@ -325,16 +404,16 @@ class LeadController(Controller):
                 card.tags = list(lead.tags)
         await _set_priority_universities(session, lead, changes, company.id)
         await apply_changes(lead, changes, contacts_service)
+        deal = (await _deals_by_contact(deals_service, [lead.id])).get(lead.id)
+        if status is not None and deal is not None:
+            lead.lead_status = _reopened(deal) if status == m.LeadStatus.QUALIFIED else status
+        elif status is not None and status != m.LeadStatus.QUALIFIED:
+            lead.lead_status = status
         for card in cards:
             card.name = lead.name  # the card is named after its lead
             history.record_changes(session, card, current_user, before[card.id], history.snapshot(card))
-        deal = (await _deals_by_contact(deals_service, [lead.id])).get(lead.id)
-        if status == m.LeadStatus.NEW:
-            if deal is None:
-                deal = await _send_to_pipeline(lead, company, current_user, deals_service, stages_service)
-            lead.lead_status = m.LeadStatus.IN_PIPELINE
-        elif status is not None:
-            lead.lead_status = status
+        if status == m.LeadStatus.QUALIFIED and deal is None:
+            deal = await _send_to_pipeline(lead, company, current_user, deals_service, stages_service)
         lead = await contacts_service.update(lead)
         return Lead.from_model(lead, deal)
 
@@ -461,6 +540,8 @@ class ConsultantController(Controller):
         company: NamedDependency[m.Business],
         data: JSONBody[ConsultantCreate],
     ) -> Consultant:
+        """Also adds them to the company with the Consultant role (or links the account with that email),
+        so they can be picked as a lead's Assigned Owner and a card's "Consultant By"."""
         business = company
         consultant = m.Consultant(
             business_id=business.id,
@@ -472,6 +553,16 @@ class ConsultantController(Controller):
             status=data.status,
         )
         consultant.business = business
+        user = await add_member(
+            consultants_service.repository.session,
+            company,
+            name=data.name,
+            role_name=CONSULTANT_ROLE,
+            email=data.email,
+            phone=data.phone,
+            prefix="consultant",
+        )
+        consultant.user_id, consultant.user = user.id, user
         return Consultant.from_model(await consultants_service.create(consultant))
 
     @get("/{consultant_id:uuid}", operation_id="GetConsultant", guards=[can_read])
@@ -494,7 +585,9 @@ class ConsultantController(Controller):
         data: JSONBody[ConsultantUpdate],
     ) -> Consultant:
         consultant = await get_scoped(consultants_service, company, consultant_id)
-        await apply_changes(consultant, data.to_dict(), consultants_service, {"company": "company_name"})
+        changes = data.to_dict()
+        await apply_changes(consultant, dict(changes), consultants_service, {"company": "company_name"})
+        await _sync_consultant_member(consultants_service.repository.session, company, consultant, changes)
         return Consultant.from_model(await consultants_service.update(consultant))
 
     @delete("/{consultant_id:uuid}", operation_id="DeleteConsultant", guards=[can_delete])
@@ -505,8 +598,16 @@ class ConsultantController(Controller):
         company: NamedDependency[m.Business],
         consultant_id: FromPath[UUID],
     ) -> None:
+        """Their member stays on cards they were picked on; one added here without sign-in leaves the company."""
         consultant = await get_scoped(consultants_service, company, consultant_id)
+        session = consultants_service.repository.session
+        user = consultant.user
         await consultants_service.delete(consultant.id)
+        if user is not None and not await _can_sign_in(session, user.id):
+            membership = user.membership(company.id)
+            if membership is not None:
+                user.memberships.remove(membership)
+                await session.flush()
 
 
 class PipelineController(Controller):
@@ -528,10 +629,38 @@ class PipelineController(Controller):
         deals_service: NamedDependency[DealService],
         current_user: NamedDependency[m.User],
         company: NamedDependency[m.Business],
-    ) -> list[UserSummary]:
-        """Active members of the company: the Saleperson / Assigned to pickers."""
-        members = await company_members(deals_service.repository.session, company.id)
-        return [UserSummary.from_user(u, company.id) for u in members]
+    ) -> list[CrmPerson]:
+        """Active members of the company: the Saleperson / Consultant By / Assigned to pickers.
+
+        `consultant` marks who can be "Consultant By"; `canSignIn` is false for people added by name only.
+        """
+        session = deals_service.repository.session
+        members = await company_members(session, company.id)
+        consultants = await _consultant_rows(session, company.id)
+        no_sign_in = set(
+            await session.scalars(
+                select(m.User.id).where(m.User.id.in_([u.id for u in members]), m.User.hashed_password.is_(None))
+            )
+        )
+        return [_person(u, company.id, consultants, no_sign_in) for u in members]
+
+    @post("/people", operation_id="CreateSalesperson", guards=[can_create])
+    async def create_salesperson(
+        self,
+        deals_service: NamedDependency[DealService],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        data: JSONBody[SalespersonCreate],
+    ) -> CrmPerson:
+        """ "New sales person": a member (Staff role) known by name only, who can't sign in.
+        Give them an account later in Settings → Users."""
+        name = data.name.strip()
+        if not name:
+            raise ApplicationClientError("Give the sales person a name")
+        session = deals_service.repository.session
+        user = await add_member(session, company, name=name, role_name=SALES_ROLE, prefix="sales")
+        user = await session.get_one(m.User, user.id, populate_existing=True)
+        return _person(user, company.id, {}, {user.id})
 
     @get("/pipeline", operation_id="GetPipeline", guards=[can_read])
     async def get_pipeline(
@@ -786,7 +915,7 @@ class PipelineController(Controller):
         if data.contact_id:
             contact = await get_scoped(contacts_service, company, data.contact_id)
             if contact.kind == m.ContactKind.LEAD:
-                contact.lead_status = m.LeadStatus.IN_PIPELINE
+                contact.lead_status = m.LeadStatus.WON if _is_won_stage(stage) else m.LeadStatus.QUALIFIED
                 # Sales person and tags are shared with the lead.
                 if not data.owner and contact.salesperson is not None:
                     owner = contact.salesperson
@@ -796,7 +925,7 @@ class PipelineController(Controller):
                 # "Consultant By" and the lead's Assigned Owner are the same person.
                 if consultant is not None:
                     contact.owner_id, contact.owner = consultant.id, consultant
-                elif contact.owner is not None and _can_be_consultant(contact.owner, stage.business_id):
+                elif contact.owner is not None and await _is_consultant(session, contact.owner, stage.business_id):
                     consultant = contact.owner
             if contact.business_id != stage.business_id:
                 raise ApplicationClientError("The contact belongs to a different business than the pipeline")
@@ -814,7 +943,7 @@ class PipelineController(Controller):
                 social_media_link=data.social_media_link,
                 follow_up_date=data.follow_up_date,
                 kind=m.ContactKind.LEAD,
-                lead_status=m.LeadStatus.IN_PIPELINE,
+                lead_status=m.LeadStatus.WON if _is_won_stage(stage) else m.LeadStatus.QUALIFIED,
                 salesperson_id=owner.id,
                 tags=tags,
             )
@@ -866,13 +995,29 @@ class PipelineController(Controller):
         deal_id: FromPath[UUID],
         data: JSONBody[DealUpdate],
     ) -> DealDetail:
-        """Edit a card from the "Edit Pipeline" dialog, or move it with `stageId` / `position`."""
+        """Edit a card from the "Edit Pipeline" dialog, or move it with `stageId` / `position`.
+
+        `status` marks it Won (and moves it to the Won stage, if the pipeline has one) or Lost (it leaves the
+        board), or Qualified to reopen it; the lead follows. Dragging a card into the Won stage also marks it Won.
+        """
         deal = await get_scoped(deals_service, company, deal_id)
         session = deals_service.repository.session
         changes = data.to_dict()
         before = history.snapshot(deal)
+        lead = deal.contact if deal.contact is not None and deal.contact.kind == m.ContactKind.LEAD else None
+        status = changes.pop("status", None)
+        if status is not None:
+            if lead is None:
+                raise ApplicationClientError("Only a lead's card can be marked Won or Lost")
+            if status not in (m.LeadStatus.WON, m.LeadStatus.LOST, m.LeadStatus.QUALIFIED):
+                raise ApplicationClientError("Mark the card Won or Lost, or Qualified to reopen it")
+            if status == m.LeadStatus.WON and "stage_id" not in changes:
+                won = await _won_stage(stages_service, company)
+                if won is not None and won.id != deal.stage_id:
+                    changes["stage_id"] = won.id
+        moved = "stage_id" in changes and changes["stage_id"] != deal.stage_id
 
-        if "stage_id" in changes and changes["stage_id"] != deal.stage_id:
+        if moved:
             target = await get_scoped(stages_service, company, changes["stage_id"])
             if target.business_id != deal.business_id:
                 raise ApplicationClientError("A deal can only move to a stage in the same business")
@@ -907,7 +1052,7 @@ class PipelineController(Controller):
                         owner_id=deal.consultant_id,
                         name=deal.name,
                         kind=m.ContactKind.LEAD,
-                        lead_status=m.LeadStatus.IN_PIPELINE,
+                        lead_status=m.LeadStatus.QUALIFIED,
                     )
                 )
                 deal.contact_id = deal.contact.id
@@ -928,6 +1073,13 @@ class PipelineController(Controller):
 
         await _set_priority_universities(session, deal.contact, universities, deal.business_id)
         await apply_changes(deal, changes, deals_service, {"date": "expected_date"})
+        if lead is not None:
+            if status is not None:
+                lead.lead_status = _reopened(deal) if status == m.LeadStatus.QUALIFIED else status
+            elif moved and _is_won_stage(deal.stage):
+                lead.lead_status = m.LeadStatus.WON
+            elif moved and lead.lead_status == m.LeadStatus.WON:
+                lead.lead_status = m.LeadStatus.QUALIFIED
         if deal.contact is not None and deal.contact.kind == m.ContactKind.LEAD:
             # The lead shows the same sales person and tags as its card.
             deal.contact.salesperson_id, deal.contact.salesperson = deal.owner_id, deal.owner
@@ -971,26 +1123,38 @@ class PipelineController(Controller):
         current_user: NamedDependency[m.User],
         company: NamedDependency[m.Business],
     ) -> FollowUps:
-        """The Follow-up tab: pipeline cards whose follow-up date is today or later, in the company's timezone.
+        """The Follow-up tab: cards' follow-up dates and open planned activities, by due date in the company's
+        timezone: Overdue (before today), Today and Upcoming.
 
         A view of the pipeline, not a copy: each item is a card (`id` = deal id) and stays in its stage.
+        Cards off the board (Unqualified or Lost leads) are left out; done activities drop off.
         """
-        try:
-            zone = ZoneInfo(company.timezone)
-        except (ZoneInfoNotFoundError, ValueError):
-            zone = ZoneInfo("UTC")
-        today = datetime.now(zone).date()
+        today, zone = company_today(company)
+        session = deals_service.repository.session
         deals = await deals_service.get_many(
-            m.Deal.business_id == company.id,
-            m.Deal.contact.has(m.Contact.follow_up_date >= today),
-            statement=select(m.Deal).join(m.Deal.contact).order_by(m.Contact.follow_up_date, m.Deal.name),
+            m.Deal.business_id == company.id, on_board(), m.Deal.contact.has(m.Contact.follow_up_date.is_not(None))
         )
         items = [FollowUp.from_model(d) for d in deals]
+        planned = (
+            await session.execute(
+                select(m.DealActivity, m.Deal)
+                .join(m.Deal, m.Deal.id == m.DealActivity.deal_id)
+                .where(
+                    m.Deal.business_id == company.id,
+                    on_board(),
+                    m.DealActivity.done_at.is_(None),
+                    m.DealActivity.due_date.is_not(None),
+                )
+            )
+        ).unique()
+        items += [FollowUp.from_model(deal, activity) for activity, deal in planned]
+        items.sort(key=lambda f: (f.due_date, f.name.lower(), f.kind))
         return FollowUps(
             today=today,
             timezone=str(zone),
-            due_today=[f for f in items if f.follow_up_date == today],
-            upcoming=[f for f in items if f.follow_up_date > today],
+            overdue=[f for f in items if f.due_date < today],
+            due_today=[f for f in items if f.due_date == today],
+            upcoming=[f for f in items if f.due_date > today],
         )
 
     @get("/search", operation_id="SearchCrm", guards=[can_read])
@@ -1137,7 +1301,10 @@ class PipelineController(Controller):
             created_by_id=current_user.id,
         )
         activity.assigned_to = assignee
-        return DealActivity.from_model(await activities_service.create(activity))
+        activity = await activities_service.create(activity)
+        history.record_activity(session, deal, current_user, f"{activity.kind} planned", _activity_detail(activity))
+        _notify_assignee(session, deal, activity, current_user)
+        return DealActivity.from_model(activity)
 
     @patch("/deal-activities/{activity_id:uuid}", operation_id="UpdateDealActivity", guards=[can_update])
     async def update_activity(
@@ -1151,15 +1318,24 @@ class PipelineController(Controller):
     ) -> DealActivity:
         """Edit an activity or mark it done with `{"done": true}`."""
         activity, deal = await _scoped_activity(activities_service, deals_service, company, activity_id)
+        session = deals_service.repository.session
         changes = data.to_dict()
         if "done" in changes:
-            activity.done_at = datetime.now(UTC) if changes.pop("done") else None
+            done = changes.pop("done")
+            if done != (activity.done_at is not None):
+                activity.done_at = datetime.now(UTC) if done else None
+                label = f"{activity.kind} done" if done else f"{activity.kind} reopened"
+                history.record_activity(session, deal, current_user, label, activity.summary)
+        reassigned = False
         if "assigned_to" in changes:
             ref = changes.pop("assigned_to")
-            assignee = await resolve_user(deals_service.repository.session, ref, deal.business_id) if ref else None
+            assignee = await resolve_user(session, ref, deal.business_id) if ref else None
+            reassigned = (assignee.id if assignee else None) != activity.assigned_to_id
             activity.assigned_to, activity.assigned_to_id = assignee, assignee.id if assignee else None
         for key, value in changes.items():
             setattr(activity, key, value)
+        if reassigned:
+            _notify_assignee(session, deal, activity, current_user)
         return DealActivity.from_model(await activities_service.update(activity))
 
     @delete("/deal-activities/{activity_id:uuid}", operation_id="DeleteDealActivity", guards=[can_update])
@@ -1187,7 +1363,7 @@ class PipelineController(Controller):
         lead = deal.contact if deal.contact and deal.contact.kind == m.ContactKind.LEAD else None
         await deals_service.delete(deal.id)
         if lead is not None and not await deals_service.count(m.Deal.contact_id == lead.id):
-            lead.lead_status = m.LeadStatus.OPEN
+            lead.lead_status = m.LeadStatus.OPEN  # no longer an opportunity
             await deals_service.repository.session.flush()
 
 
@@ -1223,24 +1399,99 @@ async def _check_stage_name(
         raise ClientException(detail=f"There is already a stage called {name}", status_code=HTTP_409_CONFLICT)
 
 
-CONSULTANT_ROLES = ("Admin", "Consultant")
-"""Roles that can be a lead's Assigned Owner / a card's "Consultant By", besides the Super Admin."""
+CONSULTANT_ROLE = "Consultant"
+SALES_ROLE = "Staff"
+"""Role given to a "New sales person"."""
+WON_STAGES = ("won", "win")
+"""A stage with one of these names is where Won cards go."""
+FOLLOW_UP_LABELS = {"overdue": "Overdue", "today": "Today", "upcoming": "Upcoming", NONE: "No follow-up date"}
+LEAD_SORTS = {
+    "name": m.Contact.name,
+    "followUpDate": m.Contact.follow_up_date,
+    "status": cast(m.Contact.lead_status, String),  # alphabetical, like the column filter's A → Z
+    "salesperson": select(m.User.name).where(m.User.id == m.Contact.salesperson_id).scalar_subquery(),
+    "created": m.Contact.created_at,
+}
 
 
-def _can_be_consultant(user: m.User, business_id: UUID) -> bool:
+async def _consultant_rows(session: Any, business_id: UUID) -> dict[UUID, bool]:
+    """Members linked to the company's Consultants tab records: True if one of their records is Active."""
+    rows = await session.execute(
+        select(m.Consultant.user_id, m.Consultant.status).where(
+            m.Consultant.business_id == business_id, m.Consultant.user_id.is_not(None)
+        )
+    )
+    linked: dict[UUID, bool] = {}
+    for user_id, status in rows:
+        linked[user_id] = linked.get(user_id, False) or status == m.RecordStatus.ACTIVE
+    return linked
+
+
+def _can_be_consultant(user: m.User, business_id: UUID, consultants: dict[UUID, bool]) -> bool:
+    """Super Admin and Admin always; anyone on the Consultants tab while Active; else the Consultant role."""
     role = user.role_in(business_id)
-    return user.is_superuser or (role is not None and (role.is_system or role.name in CONSULTANT_ROLES))
+    if user.is_superuser or (role is not None and (role.is_system or role.name == "Admin")):
+        return True
+    if user.id in consultants:
+        return consultants[user.id]
+    return role is not None and role.name == CONSULTANT_ROLE
+
+
+async def _is_consultant(session: Any, user: m.User, business_id: UUID) -> bool:
+    return _can_be_consultant(user, business_id, await _consultant_rows(session, business_id))
+
+
+def _person(user: m.User, business_id: UUID, consultants: dict[UUID, bool], no_sign_in: set[UUID]) -> CrmPerson:
+    base = UserSummary.from_user(user, business_id)
+    return CrmPerson(
+        **{f: getattr(base, f) for f in UserSummary.__struct_fields__},
+        consultant=_can_be_consultant(user, business_id, consultants),
+        can_sign_in=user.id not in no_sign_in,
+    )
+
+
+async def _can_sign_in(session: Any, user_id: UUID) -> bool:
+    return bool(await session.scalar(select(m.User.hashed_password.is_not(None)).where(m.User.id == user_id)))
+
+
+async def _sync_consultant_member(
+    session: Any, company: m.Business, consultant: m.Consultant, changes: dict[str, Any]
+) -> None:
+    """Keep a Consultants tab record's member in step: a new email that is someone's account links that account;
+    a member added without sign-in takes the record's name, email and phone."""
+    user = consultant.user
+    email = changes.get("email")
+    if email and (user is None or user.email.lower() != email.lower()):
+        account = await session.scalar(select(m.User).where(m.User.email == email))
+        if account is not None:
+            user = await add_member(session, company, name=account.name, role_name=CONSULTANT_ROLE, email=email)
+    if user is None:
+        user = await add_member(
+            session,
+            company,
+            name=consultant.name,
+            role_name=CONSULTANT_ROLE,
+            email=consultant.email,
+            phone=consultant.phone,
+            prefix="consultant",
+        )
+    elif not await _can_sign_in(session, user.id):
+        user.name = consultant.name
+        user.phones = [consultant.phone] if consultant.phone else []
+        if email and user.email.lower() != email.lower():
+            user.email = email
+    consultant.user_id, consultant.user = user.id, user
 
 
 async def _consultant(session: Any, consultant_id: UUID | None, business_id: UUID) -> m.User | None:
-    """ "Consultant By": an active Consultant, Admin or Super Admin of the deal's company."""
+    """ "Consultant By": an active consultant (Consultants tab or role), Admin or Super Admin of the company."""
     if consultant_id is None:
         return None
     user = await session.get(m.User, consultant_id)
     if user is None or not user.is_active or not (user.is_superuser or user.membership(business_id)):
         raise ApplicationClientError("Pick the consultant from this company's active users")
-    if not _can_be_consultant(user, business_id):
-        raise ApplicationClientError(f"{user.name} is not a Consultant or an Admin in this company")
+    if not await _is_consultant(session, user, business_id):
+        raise ApplicationClientError(f"{user.name} is not a consultant in this company")
     return user
 
 
@@ -1305,9 +1556,110 @@ async def _scoped_activity(
     return activity, deal
 
 
-def _check_lead_status(status: m.LeadStatus) -> None:
+def _check_lead_status(status: m.LeadStatus, has_card: bool = False) -> None:
     if status not in LEAD_INPUT_STATUSES:
-        raise ApplicationClientError('Pick Open, Contacted, New or Lost. "In Pipeline" is set when the lead moves.')
+        raise ApplicationClientError(
+            "Pick Open, Qualified, Unqualified or Lost. Won is set by marking the opportunity Won on the pipeline."
+        )
+    if status == m.LeadStatus.OPEN and has_card:
+        raise ApplicationClientError("This lead is already an opportunity. Mark it Qualified, Unqualified or Lost.")
+
+
+def _is_won_stage(stage: m.PipelineStage | None) -> bool:
+    return stage is not None and stage.name.strip().lower() in WON_STAGES
+
+
+async def _won_stage(stages_service: PipelineStageService, company: m.Business) -> m.PipelineStage | None:
+    stages = await stages_service.get_many(m.PipelineStage.business_id == company.id, OrderBy("position", "asc"))
+    return next((st for st in stages if _is_won_stage(st)), None)
+
+
+def _reopened(deal: m.Deal) -> m.LeadStatus:
+    """The status a reopened (restored) opportunity gets: Won while its card sits in the Won stage."""
+    return m.LeadStatus.WON if _is_won_stage(deal.stage) else m.LeadStatus.QUALIFIED
+
+
+def _follow_up_bucket(follow_up: dt_date | None, today: dt_date) -> str:
+    if follow_up is None:
+        return NONE
+    return "overdue" if follow_up < today else "today" if follow_up == today else "upcoming"
+
+
+def _lead_conditions(params: Any, company: m.Business) -> list[Any]:
+    """The Leads table's column filters (see `list_leads`)."""
+    where: list[Any] = [m.Contact.kind == m.ContactKind.LEAD]
+    if statuses := params.getall("status", []):
+        try:
+            where.append(m.Contact.lead_status.in_([m.LeadStatus(v) for v in statuses]))
+        except ValueError:
+            allowed = ", ".join(s.value for s in m.LeadStatus)
+            raise ApplicationClientError(f"Unknown status. Use one of: {allowed}") from None
+    if people := params.getall("salesperson", []):
+        ids = [UUID(v) for v in people if v != NONE] if all(_is_uuid(v) for v in people if v != NONE) else None
+        if ids is None:
+            raise ApplicationClientError("'salesperson' must be user ids or 'none'")
+        parts = [m.Contact.salesperson_id.in_(ids)] if ids else []
+        if NONE in people:
+            parts.append(m.Contact.salesperson_id.is_(None))
+        where.append(or_(*parts))
+    if campaigns := params.getall("campaign", []):
+        named = [c for c in campaigns if c != NONE]
+        parts = [m.Contact.tags.overlap(named)] if named else []
+        if NONE in campaigns:
+            parts.append(m.Contact.tags == [])
+        where.append(or_(*parts))
+    if buckets := params.getall("followUp", []):
+        if bad := [b for b in buckets if b not in FOLLOW_UP_LABELS]:
+            raise ApplicationClientError(f"Unknown followUp: {', '.join(bad)}. Use {', '.join(FOLLOW_UP_LABELS)}")
+        today, _ = company_today(company)
+        due = m.Contact.follow_up_date
+        options = {"overdue": due < today, "today": due == today, "upcoming": due > today, NONE: due.is_(None)}
+        where.append(or_(*(options[b] for b in buckets)))
+    if platforms := params.getall("platform", []):
+        if bad := [p for p in platforms if p not in (*PLATFORMS, "other", NONE)]:
+            raise ApplicationClientError(f"Unknown platform: {', '.join(bad)}")
+        where.append(platform_condition(m.Contact.social_media_link, platforms))
+    return where
+
+
+def _is_uuid(value: str) -> bool:
+    try:
+        UUID(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _lead_order(sort: str) -> list[Any]:
+    key = sort.removeprefix("-")
+    if key not in LEAD_SORTS:
+        raise ApplicationClientError(f"Can't sort by '{key}'. Use {', '.join(LEAD_SORTS)}")
+    column = LEAD_SORTS[key]
+    primary = column.desc().nulls_last() if sort.startswith("-") else column.asc().nulls_last()
+    return [primary, m.Contact.created_at.desc(), m.Contact.id]
+
+
+def _activity_detail(activity: m.DealActivity) -> str:
+    parts = [activity.summary]
+    if activity.due_date:
+        parts.append(f"due {activity.due_date:%-d %b %Y}")
+    if activity.assigned_to:
+        parts.append(activity.assigned_to.name)
+    return " · ".join(parts)
+
+
+def _notify_assignee(session: Any, deal: m.Deal, activity: m.DealActivity, actor: m.User) -> None:
+    due = f" · due {activity.due_date:%-d %b %Y}" if activity.due_date else ""
+    notify(
+        session,
+        business_id=deal.business_id,
+        user=activity.assigned_to,
+        actor=actor,
+        kind="activity_assigned",
+        title=f"{actor.name} assigned you a {activity.kind}",
+        body=f"{activity.summary} · {deal.name}{due}",
+        link=f"/crm/pipeline?deal={deal.id}&tab=activity",
+    )
 
 
 async def _deals_by_contact(deals_service: DealService, contact_ids: list[UUID]) -> dict[UUID, m.Deal]:
@@ -1328,7 +1680,7 @@ async def _send_to_pipeline(
     deals_service: DealService,
     stages_service: PipelineStageService,
 ) -> m.Deal:
-    """Put the lead on the pipeline's "New" stage (or the first stage) and mark it "In Pipeline"."""
+    """Put the lead on the pipeline's "New" stage (or the first stage) and mark it Qualified."""
     stages = await stages_service.get_many(
         m.PipelineStage.business_id == company.id, OrderBy("position", "asc"), OrderBy("created_at", "asc")
     )
@@ -1345,14 +1697,14 @@ async def _send_to_pipeline(
         position=await _next_position(deals_service, stage.id),
     )
     # The lead's sales person (else whoever moves it) is the card's; its Assigned Owner becomes "Consultant By".
-    consultant = lead.owner if lead.owner and _can_be_consultant(lead.owner, company.id) else None
+    session = deals_service.repository.session
+    consultant = lead.owner if lead.owner and await _is_consultant(session, lead.owner, company.id) else None
     lead.salesperson = lead.salesperson or user
     lead.salesperson_id = lead.salesperson.id
     deal.business, deal.stage, deal.contact, deal.owner = company, stage, lead, lead.salesperson
     deal.consultant, deal.consultant_id = consultant, consultant.id if consultant else None
     deal = await deals_service.create(deal)
-    session = deals_service.repository.session
     history.record_created(session, deal, user, "Moved here from Leads")
-    lead.lead_status = m.LeadStatus.IN_PIPELINE
+    lead.lead_status = m.LeadStatus.QUALIFIED
     await session.flush()
     return deal

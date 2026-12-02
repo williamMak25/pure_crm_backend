@@ -176,3 +176,24 @@ class ActivityLog(UUIDv7AuditBase):
     action: Mapped[str] = mapped_column(String(100))
     title: Mapped[str] = mapped_column(String(300))
     data: Mapped[dict[str, Any] | None] = mapped_column(JSONB, default=None)
+
+
+class Notification(UUIDv7AuditBase):
+    """An alert in the navbar bell, e.g. "Micheal assigned you a Call on Wai Yan". One row per recipient."""
+
+    __tablename__ = "notification"
+    __table_args__ = (Index("ix_notification_user_business", "user_id", "business_id", "created_at"),)
+
+    business_id: Mapped[UUID] = mapped_column(ForeignKey("business.id", ondelete="CASCADE"))
+    user_id: Mapped[UUID] = mapped_column(ForeignKey("user_account.id", ondelete="CASCADE"))
+    """Who it is for."""
+    actor_id: Mapped[UUID | None] = mapped_column(ForeignKey("user_account.id", ondelete="SET NULL"), default=None)
+    kind: Mapped[str] = mapped_column(String(50))
+    """E.g. "activity_assigned"."""
+    title: Mapped[str] = mapped_column(String(300))
+    body: Mapped[str | None] = mapped_column(String(500), default=None)
+    link: Mapped[str | None] = mapped_column(String(300), default=None)
+    """Where clicking it goes in the app, e.g. "/crm/pipeline?deal=…&tab=activity"."""
+    read_at: Mapped[datetime | None] = mapped_column(DateTimeUTC(timezone=True), default=None)
+
+    actor: Mapped[User | None] = relationship(lazy="joined", foreign_keys=[actor_id])

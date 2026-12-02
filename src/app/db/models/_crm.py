@@ -71,7 +71,7 @@ class Contact(BusinessScopedMixin, UUIDv7AuditBase):
         pg_enum(ContactKind, "contact_kind"), default=ContactKind.STUDENT, server_default=ContactKind.STUDENT.value
     )
     lead_status: Mapped[LeadStatus | None] = mapped_column(pg_enum(LeadStatus, "lead_status"), default=None)
-    """Leads only. "In Pipeline" once it has a deal on the pipeline."""
+    """Leads only. Qualified once converted to an opportunity, then Won / Lost from the pipeline."""
     salesperson_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("user_account.id", ondelete="SET NULL"), index=True, default=None
     )
@@ -214,6 +214,13 @@ class Consultant(BusinessScopedMixin, UUIDv7AuditBase):
     status: Mapped[RecordStatus] = mapped_column(
         pg_enum(RecordStatus, "record_status"), default=RecordStatus.ACTIVE, server_default=RecordStatus.ACTIVE.value
     )
+    user_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("user_account.id", ondelete="SET NULL"), index=True, default=None
+    )
+    """The company member this consultant is, so they can be a lead's Assigned Owner / a card's "Consultant By"
+    and get notifications. Created with the record (a member without sign-in unless the email is an account's)."""
+
+    user: Mapped[User | None] = relationship(lazy="joined")
 
 
 class SavedFilter(BusinessScopedMixin, UUIDv7AuditBase):

@@ -25,6 +25,7 @@ from app.domain.crm.controllers import (
     UniversityController,
 )
 from app.domain.files.controllers import FileController
+from app.domain.notifications.controllers import NotificationController
 from app.domain.organization.controllers import BusinessController
 from app.domain.organization.scope import provide_company
 from app.domain.projects.controllers import ProjectController
@@ -76,6 +77,7 @@ class ApplicationCore(InitPluginProtocol, CLIPluginProtocol):
                 ProjectController,
                 SettingsController,
                 FileController,
+                NotificationController,
             ],
         )
         app_config.route_handlers.extend([SystemController, api_router])

@@ -133,7 +133,7 @@ async def test_pipeline(client: AsyncTestClient[Litestar]) -> None:
     assert "company" not in card
     assert card["owner"]["name"] == "Test Admin" and card["owner"]["role"] == "Super Admin"
     lead = (await client.get(f"/api/crm/leads/{card['contactId']}")).json()
-    assert lead["status"] == "In Pipeline" and lead["dealId"] == card["id"]
+    assert lead["status"] == "Qualified" and lead["dealId"] == card["id"]
     assert (await client.get(f"/api/crm/contacts/{card['contactId']}")).status_code == 404  # not a student
 
     moved = await client.patch(f"/api/crm/deals/{card['id']}", json={"stageId": contacted["id"], "rating": 2})
@@ -270,18 +270,18 @@ async def test_leads_move_into_the_pipeline(client: AsyncTestClient[Litestar]) -
     students = (await client.get("/api/crm/contacts", params={"search": lead["name"].split()[-1]})).json()
     assert students["total"] == 0
 
-    assert (await client.patch(f"/api/crm/leads/{lead['id']}", json={"status": "Contacted"})).json()[
+    assert (await client.patch(f"/api/crm/leads/{lead['id']}", json={"status": "Unqualified"})).json()[
         "status"
-    ] == "Contacted"
-    refused = await client.patch(f"/api/crm/leads/{lead['id']}", json={"status": "In Pipeline"})
-    assert refused.status_code == 400
+    ] == "Unqualified"
+    refused = await client.patch(f"/api/crm/leads/{lead['id']}", json={"status": "Won"})
+    assert refused.status_code == 400  # Won comes from the pipeline
 
-    # "New" puts it on the pipeline's New stage, once.
-    moved = await client.patch(f"/api/crm/leads/{lead['id']}", json={"status": "New"})
+    # Convert to Opportunity (Qualified) puts it on the pipeline's New stage, once.
+    moved = await client.patch(f"/api/crm/leads/{lead['id']}", json={"status": "Qualified"})
     assert moved.status_code == 200, moved.text
     body = moved.json()
-    assert body["status"] == "In Pipeline" and body["stage"] == "New" and body["dealId"]
-    again = (await client.patch(f"/api/crm/leads/{lead['id']}", json={"status": "New"})).json()
+    assert body["status"] == "Qualified" and body["stage"] == "New" and body["dealId"]
+    again = (await client.patch(f"/api/crm/leads/{lead['id']}", json={"status": "Qualified"})).json()
     assert again["dealId"] == body["dealId"]
     stages = (await client.get("/api/crm/pipeline")).json()
     new_stage = next(st for st in stages if st["name"] == "New")
@@ -290,7 +290,7 @@ async def test_leads_move_into_the_pipeline(client: AsyncTestClient[Litestar]) -
     assert cards[0]["socialMediaLink"] == "https://www.instagram.com/susu"
     changes = (await client.get(f"/api/crm/deals/{body['dealId']}/history")).json()
     assert changes[-1]["action"] == "create" and changes[-1]["label"] == "Moved here from Leads"
-    in_pipeline = (await client.get("/api/crm/leads", params={"status": "In Pipeline"})).json()
+    in_pipeline = (await client.get("/api/crm/leads", params={"status": "Qualified"})).json()
     assert lead["id"] in {row["id"] for row in in_pipeline["items"]}
 
     # Removing the card puts the lead back to Open.
@@ -298,9 +298,9 @@ async def test_leads_move_into_the_pipeline(client: AsyncTestClient[Litestar]) -
     back = (await client.get(f"/api/crm/leads/{lead['id']}")).json()
     assert back["status"] == "Open" and back["dealId"] is None
 
-    # Created straight as "New": goes to the pipeline right away. Deleting the lead removes its card.
-    direct = (await client.post("/api/crm/leads", json={"name": unique("Ko Ko"), "status": "New"})).json()
-    assert direct["status"] == "In Pipeline" and direct["dealId"]
+    # Created straight as Qualified: goes to the pipeline right away. Deleting the lead removes its card.
+    direct = (await client.post("/api/crm/leads", json={"name": unique("Ko Ko"), "status": "Qualified"})).json()
+    assert direct["status"] == "Qualified" and direct["dealId"]
     assert (await client.delete(f"/api/crm/leads/{direct['id']}")).status_code == 204
     assert (await client.get(f"/api/crm/deals/{direct['dealId']}")).status_code == 404
 
