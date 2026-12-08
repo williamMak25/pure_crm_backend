@@ -165,10 +165,22 @@ class StorageSettings:
 
 
 @dataclass
+class EmailSettings:
+    """Outgoing email (the pipeline's "Send Message") goes through Resend."""
+
+    BACKEND: str = field(default_factory=get_env("EMAIL_BACKEND", "resend"))
+    """`resend`, or `memory` for the tests (sent emails are kept in `app.lib.email.outbox`)."""
+    RESEND_API_KEY: str = field(default_factory=get_env("RESEND_API_KEY", ""))
+    FROM_ADDRESS: str = field(default_factory=get_env("EMAIL_FROM", "info@pureglobalpathways.com"))
+    """Must be on a domain verified in Resend. The company's name is shown as the sender's name."""
+
+
+@dataclass
 class Settings:
     app: AppSettings = field(default_factory=AppSettings)
     db: DatabaseSettings = field(default_factory=DatabaseSettings)
     storage: StorageSettings = field(default_factory=StorageSettings)
+    email: EmailSettings = field(default_factory=EmailSettings)
 
     @classmethod
     def from_env(cls, dotenv_filename: str = ".env") -> Settings:

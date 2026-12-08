@@ -431,6 +431,8 @@ class DealUpdate(CamelizedBaseStruct, omit_defaults=True):
     phone: Phone | None | msgspec.UnsetType = msgspec.UNSET
     social_media_link: SocialLink | None | msgspec.UnsetType = msgspec.UNSET
     follow_up_date: dt.date | None | msgspec.UnsetType = msgspec.UNSET
+    follow_up_done: bool | msgspec.UnsetType = msgspec.UNSET
+    """The follow-up is done: clears the date and logs it as "Done" (not "empty")."""
     consultant_id: UUID | None | msgspec.UnsetType = msgspec.UNSET
     opened_at: dt.datetime | msgspec.UnsetType = msgspec.UNSET
     university_id: UUID | None | msgspec.UnsetType = msgspec.UNSET
@@ -468,11 +470,12 @@ class DealMessage(CamelizedBaseStruct):
 
 
 class DealMessageCreate(CamelizedBaseStruct):
-    """ "Send Message" (kind=message, with To/Subject) or "Long Note" (kind=note)."""
+    """ "Send Message" (kind=message: emailed To/Subject) or "Long Note" (kind=note)."""
 
     body: Annotated[str, msgspec.Meta(min_length=1, max_length=10000)]
     kind: m.DealMessageKind = m.DealMessageKind.MESSAGE
-    to: Annotated[str, msgspec.Meta(max_length=254)] | None = None
+    to: Email | None = None
+    """Defaults to the contact's email."""
     subject: Annotated[str, msgspec.Meta(max_length=200)] | None = None
 
 

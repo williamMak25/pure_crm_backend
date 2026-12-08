@@ -71,10 +71,17 @@ ROLES: dict[str, tuple[str, dict[str, tuple[str, ...]]]] = {
     ),
 }
 SYSTEM_ROLE = "Super Admin"
+LEAVE_TYPES = (
+    ("Annual Leave", True, 10),
+    ("Casual Leave", True, 6),
+    ("Sick Leave", True, 30),
+    ("Unpaid Leave", False, None),
+)
+"""Name, paid, days per year (None = no limit)."""
 
 
 async def setup_company(session: AsyncSession, business: m.Business, members: list[m.User] | None = None) -> None:
-    """Give a new company its default roles, pipeline stages and security settings.
+    """Give a new company its default roles, pipeline stages, leave types and security settings.
 
     Every super admin, and anyone in `members`, joins it with the Super Admin role. Safe to run again.
     """
@@ -104,6 +111,11 @@ async def setup_company(session: AsyncSession, business: m.Business, members: li
         session.add_all(
             m.PipelineStage(business_id=business.id, name=name, color=color, position=i)
             for i, (name, color) in enumerate(PIPELINE_STAGES)
+        )
+    if await session.scalar(select(m.LeaveType.id).where(m.LeaveType.business_id == business.id).limit(1)) is None:
+        session.add_all(
+            m.LeaveType(business_id=business.id, name=name, is_paid=paid, days_per_year=days)
+            for name, paid, days in LEAVE_TYPES
         )
     if await session.scalar(select(m.SecuritySettings.id).where(m.SecuritySettings.business_id == business.id)) is None:
         session.add(m.SecuritySettings(business_id=business.id))

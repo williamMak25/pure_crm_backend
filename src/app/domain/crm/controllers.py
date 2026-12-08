@@ -19,7 +19,7 @@ from sqlalchemy import String, cast, exists, func, or_, select
 
 from app.db import models as m
 from app.domain.accounts.guards import requires_company_super_admin, requires_permission
-from app.domain.accounts.members import add_member
+from app.domain.accounts.members import add_member, has_placeholder_email
 from app.domain.accounts.schemas import UserSummary
 from app.domain.crm import history
 from app.domain.crm.filters import (
@@ -99,6 +99,7 @@ from app.domain.organization.scope import (
     provide_list_query,
     resolve_user,
 )
+from app.lib.email import Email, send_email
 from app.lib.exceptions import ApplicationClientError
 from app.lib.schema import Paginated
 
@@ -1006,6 +1007,9 @@ class PipelineController(Controller):
         before = history.snapshot(deal)
         lead = deal.contact if deal.contact is not None and deal.contact.kind == m.ContactKind.LEAD else None
         status = changes.pop("status", None)
+        follow_up_done = changes.pop("follow_up_done", False)
+        if follow_up_done:
+            changes["follow_up_date"] = None
         if status is not None:
             if lead is None:
                 raise ApplicationClientError("Only a lead's card can be marked Won or Lost")
@@ -1084,7 +1088,10 @@ class PipelineController(Controller):
             # The lead shows the same sales person and tags as its card.
             deal.contact.salesperson_id, deal.contact.salesperson = deal.owner_id, deal.owner
             deal.contact.tags = list(deal.tags or [])
-        history.record_changes(session, deal, current_user, before, history.snapshot(deal))
+        after = history.snapshot(deal)
+        if follow_up_done and before.get("follow_up_date"):
+            after["follow_up_date"] = history.DONE
+        history.record_changes(session, deal, current_user, before, after)
         return DealDetail.from_model(await deals_service.update(deal))
 
     @get("/deals/{deal_id:uuid}/history", operation_id="ListDealHistory", guards=[can_read])
@@ -1249,15 +1256,35 @@ class PipelineController(Controller):
         deal_id: FromPath[UUID],
         data: JSONBody[DealMessageCreate],
     ) -> DealMessage:
-        """Log a message to the contact or an internal note. Messages are recorded, not emailed."""
+        """Email the contact (via Resend) or log an internal note.
+
+        An email comes from the company's name and the configured address; replies go to the sender's own
+        inbox (Reply-To). It is kept on the timeline only once Resend has accepted it.
+        """
         deal = await get_scoped(deals_service, company, deal_id)
-        is_message = data.kind == m.DealMessageKind.MESSAGE
+        recipient = subject = None
+        if data.kind == m.DealMessageKind.MESSAGE:
+            recipient = data.to or (deal.contact.email if deal.contact else None)
+            subject = (data.subject or "").strip()
+            if not recipient:
+                raise ApplicationClientError("Add the contact's email, or type an address in To")
+            if not subject:
+                raise ApplicationClientError("Add a subject")
+            await send_email(
+                Email(
+                    to=recipient,
+                    subject=subject,
+                    text=data.body,
+                    sender_name=company.name,
+                    reply_to=None if has_placeholder_email(current_user) else current_user.email,
+                )
+            )
         message = m.DealMessage(
             deal_id=deal.id,
             author_id=current_user.id,
             kind=data.kind,
-            recipient=(data.to or (deal.contact.email if deal.contact else None)) if is_message else None,
-            subject=data.subject,
+            recipient=recipient,
+            subject=subject or data.subject,
             body=data.body,
             stage_name=deal.stage.name,
         )

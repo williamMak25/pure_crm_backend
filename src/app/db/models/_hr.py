@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, time
 from decimal import Decimal
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from advanced_alchemy.base import UUIDv7AuditBase
@@ -20,17 +21,21 @@ from sqlalchemy import (
     Time,
     UniqueConstraint,
 )
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.models._base import BusinessScopedMixin, Money
 from app.db.models._enums import (
     ApprovalStatus,
     AttendanceStatus,
     EmployeeStatus,
+    PaymentMethod,
     PayrollStatus,
     RecordStatus,
     pg_enum,
 )
+
+if TYPE_CHECKING:
+    from app.db.models._accounts import User
 
 
 class Department(BusinessScopedMixin, UUIDv7AuditBase):
@@ -46,6 +51,8 @@ class Department(BusinessScopedMixin, UUIDv7AuditBase):
     status: Mapped[RecordStatus] = mapped_column(
         pg_enum(RecordStatus, "record_status"), default=RecordStatus.ACTIVE, server_default=RecordStatus.ACTIVE.value
     )
+
+    head: Mapped[Employee | None] = relationship(foreign_keys=[head_employee_id], lazy="joined")
 
 
 class Employee(BusinessScopedMixin, UUIDv7AuditBase):
@@ -66,6 +73,8 @@ class Employee(BusinessScopedMixin, UUIDv7AuditBase):
     """Set when the employee can also log in."""
     employee_no: Mapped[str] = mapped_column(String(50))
     name: Mapped[str] = mapped_column(String(200))
+    email: Mapped[str | None] = mapped_column(String(320), default=None)
+    phone: Mapped[str | None] = mapped_column(String(50), default=None)
     position: Mapped[str | None] = mapped_column(String(100), default=None)
     join_date: Mapped[date | None] = mapped_column(Date, default=None)
     basic_salary: Mapped[Decimal] = mapped_column(Money, default=Decimal("0"), server_default="0")
@@ -74,6 +83,8 @@ class Employee(BusinessScopedMixin, UUIDv7AuditBase):
         default=EmployeeStatus.ACTIVE,
         server_default=EmployeeStatus.ACTIVE.value,
     )
+
+    department: Mapped[Department | None] = relationship(foreign_keys=[department_id], lazy="joined")
 
 
 class Attendance(UUIDv7AuditBase):
@@ -93,6 +104,9 @@ class Attendance(UUIDv7AuditBase):
         default=AttendanceStatus.PRESENT,
         server_default=AttendanceStatus.PRESENT.value,
     )
+    notes: Mapped[str | None] = mapped_column(Text, default=None)
+
+    employee: Mapped[Employee] = relationship(lazy="joined", innerjoin=True)
 
 
 class LeaveType(BusinessScopedMixin, UUIDv7AuditBase):
@@ -115,6 +129,9 @@ class LeaveRequest(UUIDv7AuditBase):
     employee_id: Mapped[UUID] = mapped_column(ForeignKey("employee.id", ondelete="CASCADE"), index=True)
     leave_type_id: Mapped[UUID] = mapped_column(ForeignKey("leave_type.id", ondelete="RESTRICT"), index=True)
     approved_by: Mapped[UUID | None] = mapped_column(ForeignKey("user_account.id", ondelete="SET NULL"), default=None)
+    """Who approved or rejected it."""
+    requested_by: Mapped[UUID | None] = mapped_column(ForeignKey("user_account.id", ondelete="SET NULL"), default=None)
+    """Who entered it (told when it is decided)."""
     start_date: Mapped[date] = mapped_column(Date)
     end_date: Mapped[date] = mapped_column(Date)
     days: Mapped[Decimal] = mapped_column(Numeric(5, 1))
@@ -127,13 +144,20 @@ class LeaveRequest(UUIDv7AuditBase):
     )
     decided_at: Mapped[datetime | None] = mapped_column(DateTimeUTC(timezone=True), default=None)
 
+    employee: Mapped[Employee] = relationship(lazy="joined", innerjoin=True)
+    leave_type: Mapped[LeaveType] = relationship(lazy="joined", innerjoin=True)
+    approver: Mapped[User | None] = relationship(foreign_keys=[approved_by], lazy="joined")
+
 
 class PayrollRecord(UUIDv7AuditBase):
     __tablename__ = "payroll_record"
     __table_args__ = (
         UniqueConstraint("employee_id", "period_month", name="uq_payroll_employee_month"),
         CheckConstraint("extract(day from period_month) = 1", name="period_is_month_start"),
-        CheckConstraint("basic >= 0 AND allowance >= 0 AND deduction >= 0", name="amounts_positive"),
+        CheckConstraint(
+            "basic >= 0 AND allowance >= 0 AND overtime >= 0 AND bonus >= 0 AND deduction >= 0",
+            name="amounts_positive",
+        ),
     )
 
     employee_id: Mapped[UUID] = mapped_column(ForeignKey("employee.id", ondelete="RESTRICT"), index=True)
@@ -141,11 +165,46 @@ class PayrollRecord(UUIDv7AuditBase):
     """First day of the month the pay covers."""
     basic: Mapped[Decimal] = mapped_column(Money, default=Decimal("0"))
     allowance: Mapped[Decimal] = mapped_column(Money, default=Decimal("0"))
+    overtime: Mapped[Decimal] = mapped_column(Money, default=Decimal("0"), server_default="0")
+    bonus: Mapped[Decimal] = mapped_column(Money, default=Decimal("0"), server_default="0")
     deduction: Mapped[Decimal] = mapped_column(Money, default=Decimal("0"))
-    net_pay: Mapped[Decimal] = mapped_column(Money, Computed("basic + allowance - deduction", persisted=True))
+    unpaid_days: Mapped[Decimal] = mapped_column(Numeric(5, 1), default=Decimal("0"), server_default="0")
+    """Unpaid leave and absent days in the month; the run deducts them at basic / days in the month."""
+    net_pay: Mapped[Decimal] = mapped_column(
+        Money, Computed("basic + allowance + overtime + bonus - deduction", persisted=True)
+    )
     status: Mapped[PayrollStatus] = mapped_column(
         pg_enum(PayrollStatus, "payroll_status"),
         default=PayrollStatus.PENDING,
         server_default=PayrollStatus.PENDING.value,
     )
     paid_at: Mapped[datetime | None] = mapped_column(DateTimeUTC(timezone=True), default=None)
+    payment_date: Mapped[date | None] = mapped_column(Date, default=None)
+    payment_method: Mapped[PaymentMethod | None] = mapped_column(pg_enum(PaymentMethod, "payment_method"), default=None)
+    notes: Mapped[str | None] = mapped_column(Text, default=None)
+
+    employee: Mapped[Employee] = relationship(lazy="joined", innerjoin=True)
+
+
+class SalaryChange(BusinessScopedMixin, UUIDv7AuditBase):
+    """One change of an employee's basic salary (HR → Salary History). Written when the salary is set or changed."""
+
+    __tablename__ = "salary_change"
+    __table_args__ = (
+        CheckConstraint("new_salary >= 0", name="new_salary_positive"),
+        Index("ix_salary_change_employee_effective", "employee_id", "effective_date"),
+    )
+
+    employee_id: Mapped[UUID] = mapped_column(ForeignKey("employee.id", ondelete="CASCADE"))
+    previous_salary: Mapped[Decimal | None] = mapped_column(Money, default=None)
+    """None for the starting salary."""
+    new_salary: Mapped[Decimal] = mapped_column(Money)
+    effective_date: Mapped[date] = mapped_column(Date)
+    reason: Mapped[str] = mapped_column(String(100))
+    notes: Mapped[str | None] = mapped_column(Text, default=None)
+    approved_by_id: Mapped[UUID | None] = mapped_column(
+        ForeignKey("user_account.id", ondelete="SET NULL"), default=None
+    )
+
+    employee: Mapped[Employee] = relationship(lazy="joined", innerjoin=True)
+    approved_by: Mapped[User | None] = relationship(lazy="joined")

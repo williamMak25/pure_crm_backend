@@ -46,7 +46,15 @@ from app.db.models._enums import (
 )
 from app.db.models._files import StoredFile
 from app.db.models._finance import FinanceAccount, FinanceCategory, FinanceTransaction, IncomeExpense
-from app.db.models._hr import Attendance, Department, Employee, LeaveRequest, LeaveType, PayrollRecord
+from app.db.models._hr import (
+    Attendance,
+    Department,
+    Employee,
+    LeaveRequest,
+    LeaveType,
+    PayrollRecord,
+    SalaryChange,
+)
 from app.db.models._invoices import Invoice, InvoiceEvent, Payment
 from app.db.models._organization import Branch, Business, Company, SecuritySettings
 from app.db.models._projects import (
@@ -110,6 +118,7 @@ __all__ = (
     "PaymentStatus",
     "PayrollRecord",
     "PayrollStatus",
+    "SalaryChange",
     "PermissionAction",
     "PipelineStage",
     "Product",

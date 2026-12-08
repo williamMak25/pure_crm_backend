@@ -25,6 +25,14 @@ from app.domain.crm.controllers import (
     UniversityController,
 )
 from app.domain.files.controllers import FileController
+from app.domain.hr.controllers import (
+    AttendanceController,
+    DepartmentController,
+    EmployeeController,
+    LeaveController,
+    PayrollController,
+    SalaryHistoryController,
+)
 from app.domain.notifications.controllers import NotificationController
 from app.domain.organization.controllers import BusinessController
 from app.domain.organization.scope import provide_company
@@ -78,6 +86,12 @@ class ApplicationCore(InitPluginProtocol, CLIPluginProtocol):
                 SettingsController,
                 FileController,
                 NotificationController,
+                DepartmentController,
+                EmployeeController,
+                SalaryHistoryController,
+                AttendanceController,
+                LeaveController,
+                PayrollController,
             ],
         )
         app_config.route_handlers.extend([SystemController, api_router])

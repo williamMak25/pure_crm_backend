@@ -1,0 +1,232 @@
+"""HR & Payroll: departments, employees and salary history, attendance, leave and the monthly payroll run."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+from tests.conftest import ADMIN, MANAGER, SALES, use_company
+from tests.test_auth import login
+from tests.test_crm import unique
+
+if TYPE_CHECKING:
+    from litestar import Litestar
+    from litestar.testing import AsyncTestClient
+
+
+async def _employee(client: AsyncTestClient[Litestar], **body: object) -> dict:
+    response = await client.post("/api/hr/employees", json={"name": unique("Emp"), **body})
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+async def test_departments_employees_and_salary_history(client: AsyncTestClient[Litestar]) -> None:
+    await login(client, ADMIN)
+    use_company(client, "PURE Education")
+    department = (await client.post("/api/hr/departments", json={"name": unique("Dept")})).json()
+    assert (await client.post("/api/hr/departments", json={"name": department["name"]})).status_code == 409
+
+    first = await _employee(client, departmentId=department["id"], salary=500000, joinDate="2026-01-05")
+    second = await _employee(client, departmentId=department["id"])
+    assert first["employeeNo"].startswith("EMP-") and first["department"] == department["name"]
+    assert int(second["employeeNo"][4:]) == int(first["employeeNo"][4:]) + 1
+    taken = await client.post("/api/hr/employees", json={"name": "Dup", "employeeNo": first["employeeNo"]})
+    assert taken.status_code == 409
+
+    await client.patch(f"/api/hr/departments/{department['id']}", json={"headId": first["id"]})
+    listed = (await client.get("/api/hr/departments", params={"search": department["name"]})).json()["items"]
+    assert listed[0]["head"] == first["name"] and listed[0]["employees"] == 2
+    in_dept = (await client.get("/api/hr/employees", params={"department": department["id"]})).json()
+    assert in_dept["total"] == 2
+
+    # The starting salary and each change are in Salary History; the employee's salary follows.
+    raised = await client.post(
+        f"/api/hr/employees/{first['id']}/salary",
+        json={"newSalary": 600000, "effectiveDate": "2026-07-01", "reason": "Promotion"},
+    )
+    assert raised.status_code == 201, raised.text
+    assert (await client.get(f"/api/hr/employees/{first['id']}")).json()["salary"] == 600000
+    history = (await client.get("/api/hr/salary-history", params={"employee": first["id"]})).json()["items"]
+    assert [(h["previousSalary"], h["newSalary"], h["reason"]) for h in history] == [
+        (500000, 600000, "Promotion"),
+        (None, 500000, "Starting salary"),
+    ]
+    assert history[0]["approvedBy"] == "Test Admin"
+
+    # Roles without HR access are refused; the Manager role may change salaries (HR approve).
+    await login(client, SALES)
+    assert (await client.get("/api/hr/employees")).status_code == 403
+    await login(client, MANAGER)
+    same = await client.post(
+        f"/api/hr/employees/{first['id']}/salary",
+        json={"newSalary": 600000, "effectiveDate": "2026-08-01", "reason": "Adjustment"},
+    )
+    assert same.status_code == 400
+
+    await login(client, ADMIN)
+    assert (await client.delete(f"/api/hr/employees/{second['id']}")).status_code == 204
+
+
+async def test_leave_requests_balance_and_attendance(client: AsyncTestClient[Litestar]) -> None:
+    await login(client, ADMIN)
+    use_company(client, "PURE Education")
+    employee = await _employee(client)
+    types = {t["name"]: t for t in (await client.get("/api/hr/leaves/types")).json()}
+    assert types["Annual Leave"]["daysPerYear"] == 10 and types["Unpaid Leave"]["isPaid"] is False
+    annual = types["Annual Leave"]["id"]
+
+    body = {"employeeId": employee["id"], "leaveTypeId": annual, "startDate": "2026-03-02", "endDate": "2026-03-04"}
+    request = (await client.post("/api/hr/leaves", json=body)).json()
+    assert request["days"] == 3 and request["status"] == "Pending"
+    overlapping = await client.post("/api/hr/leaves", json={**body, "startDate": "2026-03-04", "endDate": "2026-03-05"})
+    assert overlapping.status_code == 409
+
+    approved = await client.post(f"/api/hr/leaves/{request['id']}/approve")
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["status"] == "Approved" and approved.json()["decidedBy"] == "Test Admin"
+    marked = (await client.get("/api/hr/attendance", params={"employee": employee["id"]})).json()["items"]
+    assert sorted(a["date"] for a in marked) == ["2026-03-02", "2026-03-03", "2026-03-04"]
+    assert {a["status"] for a in marked} == {"On Leave"}
+    assert (await client.delete(f"/api/hr/leaves/{request['id']}")).status_code == 400
+
+    balance = {
+        b["leaveType"]: b
+        for b in (await client.get("/api/hr/leaves/balance", params={"employee": employee["id"], "year": 2026})).json()
+    }
+    assert (balance["Annual Leave"]["used"], balance["Annual Leave"]["remaining"]) == (3, 7)
+
+    # More than the yearly allowance can't be approved.
+    too_long = (
+        await client.post("/api/hr/leaves", json={**body, "startDate": "2026-05-04", "endDate": "2026-05-11"})
+    ).json()
+    refused = await client.post(f"/api/hr/leaves/{too_long['id']}/approve")
+    assert refused.status_code == 400 and "7 of 10 days" in refused.json()["message"]
+    rejected = await client.post(f"/api/hr/leaves/{too_long['id']}/reject")
+    assert rejected.json()["status"] == "Rejected"
+    assert (await client.post(f"/api/hr/leaves/{too_long['id']}/approve")).status_code == 400
+
+    half = await client.post(
+        "/api/hr/leaves", json={**body, "startDate": "2026-06-01", "endDate": "2026-06-01", "days": 0.5}
+    )
+    assert half.json()["days"] == 0.5
+
+
+async def test_attendance_sheet(client: AsyncTestClient[Litestar]) -> None:
+    await login(client, ADMIN)
+    use_company(client, "PURE Education")
+    employee = await _employee(client, joinDate="2026-01-01")
+    day = "2026-04-06"
+    sheet = (await client.get("/api/hr/attendance/sheet", params={"day": day})).json()
+    row = next(r for r in sheet if r["employeeId"] == employee["id"])
+    assert row["attendance"] is None and row["onLeave"] is None
+
+    saved = await client.post(
+        "/api/hr/attendance/sheet",
+        json={
+            "date": day,
+            "entries": [{"employeeId": employee["id"], "status": "Late", "checkIn": "09:40", "checkOut": "17:10"}],
+        },
+    )
+    assert saved.status_code == 201, saved.text
+    assert saved.json()[0]["hours"] == 7.5
+    # Saving the sheet again replaces the day's row.
+    await client.post(
+        "/api/hr/attendance/sheet", json={"date": day, "entries": [{"employeeId": employee["id"], "status": "Absent"}]}
+    )
+    listed = (await client.get("/api/hr/attendance", params={"day": day, "employee": employee["id"]})).json()
+    assert listed["total"] == 1 and listed["items"][0]["status"] == "Absent"
+
+    duplicate = await client.post("/api/hr/attendance", json={"employeeId": employee["id"], "date": day})
+    assert duplicate.status_code == 409
+    backwards = await client.post(
+        "/api/hr/attendance",
+        json={"employeeId": employee["id"], "date": "2026-04-07", "checkIn": "17:00", "checkOut": "09:00"},
+    )
+    assert backwards.status_code == 400
+
+
+async def test_monthly_payroll_run(client: AsyncTestClient[Litestar]) -> None:
+    await login(client, ADMIN)
+    use_company(client, "GPM")
+    employee = await _employee(client, salary=3100, joinDate="2025-06-01")
+    later = await _employee(client, salary=1000, joinDate="2026-02-01")  # joins after January
+    unpaid = next(t["id"] for t in (await client.get("/api/hr/leaves/types")).json() if t["name"] == "Unpaid Leave")
+
+    # January 2026 has 31 days: 1 absent day + 2 days of unpaid leave = 3 unpaid days, 100 each.
+    await client.post(
+        "/api/hr/attendance", json={"employeeId": employee["id"], "date": "2026-01-12", "status": "Absent"}
+    )
+    leave = (
+        await client.post(
+            "/api/hr/leaves",
+            json={
+                "employeeId": employee["id"],
+                "leaveTypeId": unpaid,
+                "startDate": "2026-01-20",
+                "endDate": "2026-01-21",
+            },
+        )
+    ).json()
+    await client.post(f"/api/hr/leaves/{leave['id']}/approve")
+
+    run = (await client.post("/api/hr/payroll/run", json={"month": "2026-01"})).json()
+    assert run["created"] >= 1
+    lines = (await client.get("/api/hr/payroll", params={"month": "2026-01", "pageSize": 100})).json()["items"]
+    line = next(p for p in lines if p["employeeId"] == employee["id"])
+    assert not any(p["employeeId"] == later["id"] for p in lines)
+    assert (line["basic"], line["unpaidDays"], line["deduction"], line["netPay"]) == (3100, 3, 300, 2800)
+    assert line["status"] == "Pending" and line["month"] == "2026-01"
+    assert (await client.post("/api/hr/payroll/run", json={"month": "2026-01"})).json()["created"] == 0
+
+    edited = await client.patch(f"/api/hr/payroll/{line['id']}", json={"bonus": 500, "overtime": 50})
+    assert edited.json()["netPay"] == 3350
+    assert (await client.patch(f"/api/hr/payroll/{line['id']}", json={"deduction": 99999})).status_code == 400
+
+    paid = await client.post(
+        "/api/hr/payroll/pay", json={"ids": [line["id"]], "paymentDate": "2026-01-31", "paymentMethod": "KBZ Pay"}
+    )
+    assert paid.status_code == 200, paid.text
+    assert paid.json()[0]["status"] == "Paid" and paid.json()[0]["paymentMethod"] == "KBZ Pay"
+    assert (await client.patch(f"/api/hr/payroll/{line['id']}", json={"bonus": 1})).status_code == 400
+    assert (await client.delete(f"/api/hr/payroll/{line['id']}")).status_code == 400
+
+    summary = (await client.get("/api/hr/payroll/summary", params={"month": "2026-01"})).json()
+    assert summary["paid"] >= 3350 and summary["paidCount"] >= 1
+    assert (await client.delete(f"/api/hr/employees/{employee['id']}")).status_code == 409
+
+
+async def test_excel_exports(client: AsyncTestClient[Litestar]) -> None:
+    from io import BytesIO
+
+    from openpyxl import load_workbook
+
+    await login(client, ADMIN)
+    use_company(client, "Anime House")
+    employee = await _employee(client, salary=1000, joinDate="2025-01-01")
+    await client.post(
+        f"/api/hr/employees/{employee['id']}/salary",
+        json={"newSalary": 1200, "effectiveDate": "2026-02-01", "reason": "Promotion"},
+    )
+    await client.post("/api/hr/payroll/run", json={"month": "2026-02"})
+
+    response = await client.get("/api/hr/payroll/export", params={"month": "2026-02", "search": employee["name"]})
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("application/vnd.openxmlformats")
+    assert "payroll-anime-house-2026-02.xlsx" in response.headers["content-disposition"]
+    sheet = load_workbook(BytesIO(response.content)).active
+    rows = [[c.value for c in row] for row in sheet.iter_rows()]
+    assert rows[0][0] == "Anime House · Payroll · February 2026"
+    assert rows[2][:5] == ["Employee ID", "Employee", "Department", "Month", "Basic Salary (MMK)"]
+    assert rows[3][1] == employee["name"] and rows[3][4] == 1200 and rows[3][11] == "Pending"
+    assert rows[4][0] == "Total" and rows[4][10] == "=SUM(K4:K4)"
+
+    history = await client.get("/api/hr/salary-history/export", params={"employee": employee["id"]})
+    assert history.status_code == 200
+    sheet = load_workbook(BytesIO(history.content)).active
+    entries = [[c.value for c in row] for row in sheet.iter_rows(min_row=4)]
+    assert [(e[3], e[4], e[5], e[7]) for e in entries] == [
+        (1000, 1200, 200, "Promotion"),
+        (None, 1000, None, "Starting salary"),
+    ]
+
+    await login(client, SALES)
+    assert (await client.get("/api/hr/payroll/export")).status_code == 403

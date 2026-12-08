@@ -43,6 +43,10 @@ FIELDS = {
 Snapshot = dict[str, str | None]
 
 
+DONE = "Done"
+"""Logged as a follow-up date's new value when the follow-up was marked done (the date is cleared)."""
+
+
 def snapshot(deal: m.Deal) -> Snapshot:
     """The card's tracked fields as display strings."""
     contact = deal.contact

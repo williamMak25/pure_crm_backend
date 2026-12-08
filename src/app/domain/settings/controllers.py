@@ -344,7 +344,7 @@ class SettingsController(Controller):
             raise ApplicationClientError("You can't delete the last company")
         if records := await _company_records(session, target.id):
             raise ApplicationConflictError(f"{target.name} still has {records}. Move or delete them first.")
-        for model in (m.PipelineStage, m.DocumentSequence, m.Role):
+        for model in (m.PipelineStage, m.LeaveType, m.DocumentSequence, m.Role):
             await session.execute(sql_delete(model).where(model.business_id == target.id))
         await session.delete(target)
 
@@ -377,7 +377,15 @@ class SettingsController(Controller):
 
 # ---------- helpers ----------
 # Rows in these tables belong to a company but don't count as "its records" when deleting it.
-_COMPANY_SETUP_TABLES = {"pipeline_stage", "document_sequence", "branch", "user_business", "role", "security_settings"}
+_COMPANY_SETUP_TABLES = {
+    "pipeline_stage",
+    "leave_type",
+    "document_sequence",
+    "branch",
+    "user_business",
+    "role",
+    "security_settings",
+}
 
 
 def _temporary_password() -> str:

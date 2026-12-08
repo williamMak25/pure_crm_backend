@@ -6,6 +6,7 @@ from __future__ import annotations
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
+from app.lib.email import outbox
 from tests.conftest import ADMIN, SALES, use_company
 from tests.test_auth import login
 from tests.test_crm import unique
@@ -215,3 +216,39 @@ async def test_leads_column_filters(client: AsyncTestClient[Litestar]) -> None:
     assert any(f["label"] == "Test Sales" for f in facets["salesperson"])
     for lead in (a, b):
         await client.delete(f"/api/crm/leads/{lead['id']}")
+
+
+async def test_follow_up_done_is_logged_as_done(client: AsyncTestClient[Litestar]) -> None:
+    await login(client, ADMIN)
+    use_company(client, "PURE Education")
+    lead = (await client.post("/api/crm/leads", json={"name": unique("Done")})).json()
+    deal_id = (await client.patch(f"/api/crm/leads/{lead['id']}", json={"status": "Qualified"})).json()["dealId"]
+    await client.patch(f"/api/crm/deals/{deal_id}", json={"followUpDate": today().date().isoformat()})
+
+    done = (await client.patch(f"/api/crm/deals/{deal_id}", json={"followUpDone": True})).json()
+    assert done["followUpDate"] is None
+    changes = [
+        c for c in (await client.get(f"/api/crm/deals/{deal_id}/history")).json() if c.get("field") == "follow_up_date"
+    ]
+    assert changes[0]["oldValue"] == today().date().isoformat() and changes[0]["newValue"] == "Done"
+
+
+async def test_send_message_emails_the_contact(client: AsyncTestClient[Litestar]) -> None:
+    await login(client, ADMIN)
+    use_company(client, "PURE Education")
+    lead = (await client.post("/api/crm/leads", json={"name": unique("Mail"), "email": "student@example.com"})).json()
+    deal_id = (await client.patch(f"/api/crm/leads/{lead['id']}", json={"status": "Qualified"})).json()["dealId"]
+    url = f"/api/crm/deals/{deal_id}/messages"
+    outbox.clear()
+
+    sent = await client.post(url, json={"subject": "Your application", "body": "Hello,\nSee you soon."})
+    assert sent.status_code == 201, sent.text
+    assert sent.json()["recipient"] == "student@example.com"
+    [email] = outbox
+    assert (email.to, email.subject, email.sender_name) == ("student@example.com", "Your application", "PURE Education")
+    assert email.reply_to == ADMIN[0]
+
+    # Nothing is sent (or kept) without a subject or a valid address.
+    assert (await client.post(url, json={"body": "Hi"})).status_code == 400
+    assert (await client.post(url, json={"subject": "Hi", "body": "Hi", "to": "not-an-email"})).status_code == 400
+    assert len(outbox) == 1

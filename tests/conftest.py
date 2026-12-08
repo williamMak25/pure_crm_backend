@@ -20,6 +20,7 @@ os.environ["SECRET_KEY"] = "test-secret-key-that-is-at-least-32-bytes-long"
 os.environ["ALLOWED_CORS_ORIGINS"] = "http://localhost:5173"
 # Files go to an in-memory store; signed links are then "memory://<key>".
 os.environ["STORAGE_BACKEND"] = "memory"
+os.environ["EMAIL_BACKEND"] = "memory"
 os.environ["STORAGE_MAX_UPLOAD_MB"] = "1"
 
 if TYPE_CHECKING:
