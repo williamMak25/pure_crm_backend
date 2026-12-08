@@ -48,7 +48,7 @@ async def send_email(email: Email) -> None:
     if not settings.RESEND_API_KEY:
         msg = "Email isn't set up on this server (RESEND_API_KEY is missing)"
         raise EmailError(msg)
-    sender = email.sender_name.replace('"', "").replace("<", "").replace(">", "")
+    sender = (settings.FROM_NAME or email.sender_name).replace('"', "").replace("<", "").replace(">", "")
     payload = {
         "from": f"{sender} <{settings.FROM_ADDRESS}>",
         "to": [email.to],
