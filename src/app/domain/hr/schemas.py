@@ -30,39 +30,6 @@ def _clock(value: dt.time | None) -> str | None:
     return value.strftime("%H:%M") if value else None
 
 
-# ---------- Departments ----------
-class Department(CamelizedBaseStruct):
-    id: UUID
-    name: str
-    head_id: UUID | None
-    head: str | None
-    employees: int
-    status: m.RecordStatus
-
-    @classmethod
-    def from_model(cls, d: m.Department, employees: int = 0) -> Department:
-        return cls(
-            id=d.id,
-            name=d.name,
-            head_id=d.head_employee_id,
-            head=d.head.name if d.head else None,
-            employees=employees,
-            status=d.status,
-        )
-
-
-class DepartmentCreate(CamelizedBaseStruct):
-    name: Annotated[str, msgspec.Meta(min_length=1, max_length=100)]
-    head_id: UUID | None = None
-    status: m.RecordStatus = m.RecordStatus.ACTIVE
-
-
-class DepartmentUpdate(CamelizedBaseStruct, omit_defaults=True):
-    name: Annotated[str, msgspec.Meta(min_length=1, max_length=100)] | msgspec.UnsetType = msgspec.UNSET
-    head_id: UUID | None | msgspec.UnsetType = msgspec.UNSET
-    status: m.RecordStatus | msgspec.UnsetType = msgspec.UNSET
-
-
 # ---------- Employees ----------
 class Employee(CamelizedBaseStruct):
     id: UUID
@@ -70,8 +37,10 @@ class Employee(CamelizedBaseStruct):
     name: str
     email: str | None
     phone: str | None
-    department_id: UUID | None
-    department: str | None
+    user_id: UUID | None
+    """The sign-in account linked to this employee: they see their own HR records."""
+    account: str | None
+    """That account's email."""
     position: str | None
     join_date: dt.date | None
     salary: float
@@ -85,8 +54,8 @@ class Employee(CamelizedBaseStruct):
             name=e.name,
             email=e.email,
             phone=e.phone,
-            department_id=e.department_id,
-            department=e.department.name if e.department else None,
+            user_id=e.user_id,
+            account=e.user.email if e.user else None,
             position=e.position,
             join_date=e.join_date,
             salary=_money(e.basic_salary),
@@ -100,7 +69,8 @@ class EmployeeCreate(CamelizedBaseStruct):
     """Blank = the next "EMP-001" number."""
     email: Email | None = None
     phone: Phone | None = None
-    department_id: UUID | None = None
+    user_id: UUID | None = None
+    """Their sign-in account. Blank = the company member with the same email, if any."""
     position: Annotated[str, msgspec.Meta(max_length=100)] | None = None
     join_date: dt.date | None = None
     salary: Amount = 0
@@ -115,10 +85,40 @@ class EmployeeUpdate(CamelizedBaseStruct, omit_defaults=True):
     employee_no: Annotated[str, msgspec.Meta(min_length=1, max_length=50)] | msgspec.UnsetType = msgspec.UNSET
     email: Email | None | msgspec.UnsetType = msgspec.UNSET
     phone: Phone | None | msgspec.UnsetType = msgspec.UNSET
-    department_id: UUID | None | msgspec.UnsetType = msgspec.UNSET
+    user_id: UUID | None | msgspec.UnsetType = msgspec.UNSET
     position: Annotated[str, msgspec.Meta(max_length=100)] | None | msgspec.UnsetType = msgspec.UNSET
     join_date: dt.date | None | msgspec.UnsetType = msgspec.UNSET
     status: m.EmployeeStatus | msgspec.UnsetType = msgspec.UNSET
+
+
+class EmployeeAccount(CamelizedBaseStruct):
+    """A company member who can be linked to an employee ("Login Account")."""
+
+    id: UUID
+    name: str
+    email: str
+    employee_id: UUID | None
+    """The employee already linked to this account, if any."""
+
+
+class EmployeeLogin(CamelizedBaseStruct):
+    """After "Create a new login": the linked account, and its temporary password (shown once)."""
+
+    employee: Employee
+    name: str
+    email: str
+    temporary_password: str | None
+    """None when an account with this email already existed (it was linked, and keeps its password)."""
+    existing_account: bool
+
+
+class HrViewer(CamelizedBaseStruct):
+    """What the signed-in user may see in HR (GET /hr/employees/me)."""
+
+    manage: bool
+    """Has the HR "read" permission: sees every employee's records."""
+    employee: Employee | None
+    """Their own employee record, if HR linked their account to one."""
 
 
 # ---------- Salary history ----------
@@ -127,7 +127,6 @@ class SalaryChange(CamelizedBaseStruct):
     employee_id: UUID
     employee_no: str
     employee: str
-    department: str | None
     previous_salary: float | None
     new_salary: float
     effective_date: dt.date
@@ -144,7 +143,6 @@ class SalaryChange(CamelizedBaseStruct):
             employee_id=e.id,
             employee_no=e.employee_no,
             employee=e.name,
-            department=e.department.name if e.department else None,
             previous_salary=None if c.previous_salary is None else _money(c.previous_salary),
             new_salary=_money(c.new_salary),
             effective_date=c.effective_date,
@@ -168,7 +166,6 @@ class Attendance(CamelizedBaseStruct):
     employee_id: UUID
     employee_no: str
     employee: str
-    department: str | None
     date: dt.date
     check_in: str | None
     check_out: str | None
@@ -188,7 +185,6 @@ class Attendance(CamelizedBaseStruct):
             employee_id=e.id,
             employee_no=e.employee_no,
             employee=e.name,
-            department=e.department.name if e.department else None,
             date=a.work_date,
             check_in=_clock(a.check_in),
             check_out=_clock(a.check_out),
@@ -236,7 +232,6 @@ class AttendanceSheetRow(CamelizedBaseStruct):
     employee_id: UUID
     employee_no: str
     employee: str
-    department: str | None
     attendance: Attendance | None
     on_leave: str | None
     """The approved leave type covering this day, if any."""
@@ -271,7 +266,6 @@ class LeaveRequest(CamelizedBaseStruct):
     employee_id: UUID
     employee_no: str
     employee: str
-    department: str | None
     leave_type_id: UUID
     leave_type: str
     is_paid: bool
@@ -292,7 +286,6 @@ class LeaveRequest(CamelizedBaseStruct):
             employee_id=e.id,
             employee_no=e.employee_no,
             employee=e.name,
-            department=e.department.name if e.department else None,
             leave_type_id=r.leave_type_id,
             leave_type=r.leave_type.name,
             is_paid=r.leave_type.is_paid,
@@ -348,7 +341,6 @@ class PayrollRecord(CamelizedBaseStruct):
     employee_id: UUID
     employee_no: str
     employee: str
-    department: str | None
     month: str
     basic: float
     allowance: float
@@ -370,7 +362,6 @@ class PayrollRecord(CamelizedBaseStruct):
             employee_id=e.id,
             employee_no=e.employee_no,
             employee=e.name,
-            department=e.department.name if e.department else None,
             month=p.period_month.strftime("%Y-%m"),
             basic=_money(p.basic),
             allowance=_money(p.allowance),
@@ -423,3 +414,125 @@ class PayrollSummary(CamelizedBaseStruct):
     pending: float
     paid_count: int
     pending_count: int
+
+
+# ---------- Performance: monthly KPIs and quarterly reviews ----------
+Quarter = Annotated[str, msgspec.Meta(pattern=r"^\d{4}-Q[1-4]$")]
+"""A review quarter, "2026-Q4"."""
+
+
+class KpiMetric(CamelizedBaseStruct):
+    """A KPI the system counts by itself."""
+
+    key: str
+    label: str
+    group: str
+    """Sales, Activities, Projects or Attendance."""
+    unit: str
+    """count, money or percent."""
+    higher_is_better: bool
+    needs_account: bool
+    """Counted from the employee's sign-in account (CRM and project work), so it needs a Login Account."""
+    description: str
+
+
+class KpiTargetInput(CamelizedBaseStruct):
+    metric: Annotated[str, msgspec.Meta(min_length=1, max_length=50)]
+    target: Annotated[float, msgspec.Meta(ge=0, le=1_000_000_000_000)]
+    weight: Annotated[int, msgspec.Meta(ge=1, le=100)]
+
+
+class KpiTargetSet(CamelizedBaseStruct):
+    """An employee's KPIs for a month; the weights add up to 100. An empty list clears them."""
+
+    targets: Annotated[list[KpiTargetInput], msgspec.Meta(max_length=8)]
+
+
+class KpiCopy(CamelizedBaseStruct):
+    from_month: Month
+    to_month: Month
+
+
+class KpiLine(CamelizedBaseStruct):
+    metric: str
+    label: str
+    unit: str
+    higher_is_better: bool
+    target: float
+    weight: int
+    actual: float | None
+    """None when there was nothing to measure (e.g. no activities due), or no Login Account for a CRM KPI."""
+    achievement: float | None
+    """Percent of target reached, capped at 120."""
+
+
+class EmployeeRef(CamelizedBaseStruct):
+    id: UUID
+    employee_no: str
+    name: str
+    has_account: bool
+
+
+class ScorecardSummary(CamelizedBaseStruct):
+    employee: EmployeeRef
+    targets: int
+    score: float | None
+    band: str | None
+    """Exceeds, Meets or Below; None without targets."""
+
+
+class Scorecard(CamelizedBaseStruct):
+    employee: EmployeeRef
+    month: str
+    lines: list[KpiLine]
+    score: float | None
+    band: str | None
+
+
+class ReviewMonth(CamelizedBaseStruct):
+    month: str
+    score: float | None
+    band: str | None
+
+
+class ReviewInput(CamelizedBaseStruct):
+    ratings: dict[str, Annotated[int, msgspec.Meta(ge=1, le=5)]]
+    comments: Annotated[str, msgspec.Meta(max_length=5000)] | None = None
+
+
+class ReviewSummary(CamelizedBaseStruct):
+    employee: EmployeeRef
+    quarter: str
+    status: str
+    """Not started, Draft or Submitted."""
+    kpi_score: float | None
+    manager_rating: float | None
+    """Average competency rating as a percent (5/5 = 100)."""
+    final_score: float | None
+    band: str | None
+
+
+class Review(ReviewSummary):
+    competencies: list[str]
+    ratings: dict[str, int]
+    comments: str | None
+    months: list[ReviewMonth]
+    reviewer: str | None
+    submitted_at: dt.datetime | None
+    kpi_weight: int
+    """Share of the KPI score in the final score (percent); the rest is the manager's rating."""
+
+
+class ScoreSeries(CamelizedBaseStruct):
+    employee: EmployeeRef
+    scores: list[float | None]
+    """One per month in `ScoreTrend.months`; None without targets (or nothing measured)."""
+
+
+class ScoreTrend(CamelizedBaseStruct):
+    """KPI scores over recent months: each employee's, and the team average."""
+
+    months: list[str]
+    team: list[float | None]
+    """Average of the employees with a score that month."""
+    employees: list[ScoreSeries]

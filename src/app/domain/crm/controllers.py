@@ -1258,7 +1258,7 @@ class PipelineController(Controller):
     ) -> DealMessage:
         """Email the contact (via Resend) or log an internal note.
 
-        An email comes from the company's name and the configured address; replies go to the sender's own
+        An email comes from EMAIL_FROM_NAME (or the company's name) and EMAIL_USER; replies go to the sender's own
         inbox (Reply-To). It is kept on the timeline only once Resend has accepted it.
         """
         deal = await get_scoped(deals_service, company, deal_id)

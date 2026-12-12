@@ -1,13 +1,18 @@
-"""HR & Payroll: departments, employees, salary history, attendance, leave and payroll.
+"""HR & Payroll: employees, salary history, attendance, leave and payroll.
 
 Everything belongs to the selected company (`X-Company`). HR staff enter attendance and leave; roles with
 the HR "approve" permission decide leave, change salaries and mark payroll paid.
+
+Who sees what: roles with the HR "read" permission see every employee. Anyone else sees only their own
+records, once HR links their sign-in account to an employee ("Login Account"); the read endpoints below
+call `_viewer` for that instead of using a permission guard.
 """
 
 from __future__ import annotations
 
 import calendar
 import re
+import secrets
 from collections import defaultdict
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -16,13 +21,14 @@ from uuid import UUID
 
 from litestar import Controller, Response, delete, get, patch, post
 from litestar.di import NamedDependency, Provide
-from litestar.exceptions import NotFoundException
+from litestar.exceptions import NotFoundException, PermissionDeniedException
 from litestar.params import FromPath, FromQuery, JSONBody
 from sqlalchemy import extract, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import models as m
 from app.domain.accounts.guards import requires_permission
+from app.domain.accounts.members import company_role, has_placeholder_email
 from app.domain.crm.filters import company_today
 from app.domain.hr.schemas import (
     Attendance,
@@ -30,12 +36,12 @@ from app.domain.hr.schemas import (
     AttendanceSheet,
     AttendanceSheetRow,
     AttendanceUpdate,
-    Department,
-    DepartmentCreate,
-    DepartmentUpdate,
     Employee,
+    EmployeeAccount,
     EmployeeCreate,
+    EmployeeLogin,
     EmployeeUpdate,
+    HrViewer,
     LeaveBalance,
     LeaveRequest,
     LeaveRequestCreate,
@@ -54,8 +60,8 @@ from app.domain.hr.schemas import (
     SalaryChangeCreate,
 )
 from app.domain.notifications.controllers import notify
-from app.domain.organization.scope import ListQuery, provide_list_query
-from app.lib import xlsx
+from app.domain.organization.scope import ListQuery, company_members, provide_list_query
+from app.lib import crypt, xlsx
 from app.lib.exceptions import ApplicationClientError, ApplicationConflictError
 from app.lib.schema import Paginated
 
@@ -69,6 +75,8 @@ can_approve = requires_permission(m.AppModule.HR, m.PermissionAction.APPROVE)
 list_query_dependency = Provide(provide_list_query, sync_to_thread=False)
 EMPLOYEE_NO = re.compile(r"^EMP-(\d+)$")
 STARTING_SALARY = "Starting salary"
+LOGIN_ROLE = "Staff"
+"""Role of a login created from HR; admins can change it in Settings → Users."""
 CENT = Decimal("0.01")
 
 
@@ -111,13 +119,37 @@ async def _employee(session: AsyncSession, company: m.Business, employee_id: UUI
     return employee
 
 
-async def _department(session: AsyncSession, company: m.Business, department_id: UUID | None) -> m.Department | None:
-    if department_id is None:
+async def _viewer(session: AsyncSession, user: m.User, company: m.Business) -> UUID | None:
+    """None when the user sees every employee (HR "read"); otherwise the id of their own employee record."""
+    if user.has_permission(m.AppModule.HR, m.PermissionAction.READ, company.id):
         return None
-    department = await session.get(m.Department, department_id)
-    if department is None or department.business_id != company.id:
-        raise ApplicationClientError("That department isn't in this company")
-    return department
+    own = await session.scalar(
+        select(m.Employee.id).where(m.Employee.business_id == company.id, m.Employee.user_id == user.id)
+    )
+    if own is None:
+        raise PermissionDeniedException(
+            detail="You can see your HR records once HR links your account to your employee record"
+        )
+    return own
+
+
+async def _account(
+    session: AsyncSession, company: m.Business, user_id: UUID | None, own: UUID | None = None
+) -> m.User | None:
+    """A company member to link as an employee's sign-in account, not already linked to another employee."""
+    if user_id is None:
+        return None
+    user = await session.get(m.User, user_id)
+    if user is None or not (user.is_superuser or user.membership(company.id)):
+        raise ApplicationClientError("That account isn't a member of this company")
+    taken = await session.scalar(
+        select(m.Employee.name).where(
+            m.Employee.business_id == company.id, m.Employee.user_id == user.id, m.Employee.id != own if own else True
+        )
+    )
+    if taken:
+        raise ApplicationConflictError(f"{user.email} is already the account of {taken}")
+    return user
 
 
 async def _leave_type(session: AsyncSession, company: m.Business, leave_type_id: UUID) -> m.LeaveType:
@@ -169,128 +201,41 @@ async def _check_employee_no(session: AsyncSession, company: m.Business, number:
         raise ApplicationConflictError(f"Another employee already has Employee ID {number}")
 
 
-# ---------- Departments ----------
-class DepartmentController(Controller):
-    path = "/hr/departments"
-    tags = ["HR"]
-    dependencies = {"list_query": list_query_dependency}
-
-    async def _counts(self, session: AsyncSession, ids: list[UUID]) -> dict[UUID, int]:
-        if not ids:
-            return {}
-        rows = await session.execute(
-            select(m.Employee.department_id, func.count())
-            .where(m.Employee.department_id.in_(ids), m.Employee.status != m.EmployeeStatus.INACTIVE)
-            .group_by(m.Employee.department_id)
-        )
-        return dict(rows.tuples().all())
-
-    async def _check_name(self, session: AsyncSession, company: m.Business, name: str, own: UUID | None = None) -> None:
-        taken = await session.scalar(
-            select(m.Department.id).where(
-                m.Department.business_id == company.id,
-                func.lower(m.Department.name) == name.strip().lower(),
-                m.Department.id != own if own else True,
-            )
-        )
-        if taken:
-            raise ApplicationConflictError(f"A department named {name} already exists")
-
-    async def _head(self, session: AsyncSession, company: m.Business, head_id: UUID | None) -> m.Employee | None:
-        return await _employee(session, company, head_id) if head_id else None
-
-    @get(operation_id="ListDepartments", guards=[can_read])
-    async def list_departments(
-        self,
-        db_session: NamedDependency[AsyncSession],
-        current_user: NamedDependency[m.User],
-        company: NamedDependency[m.Business],
-        list_query: NamedDependency[ListQuery],
-    ) -> Paginated[Department]:
-        """Employee counts leave out inactive employees."""
-        statement = select(m.Department).where(m.Department.business_id == company.id)
-        if status := _status(m.RecordStatus, list_query.status):
-            statement = statement.where(m.Department.status == status)
-        if list_query.search:
-            statement = statement.where(m.Department.name.ilike(_like(list_query.search), escape="\\"))
-        items, total = await _page(db_session, statement, list_query, m.Department.name)
-        counts = await self._counts(db_session, [d.id for d in items])
-        return _paginated([Department.from_model(d, counts.get(d.id, 0)) for d in items], total, list_query)
-
-    @post(operation_id="CreateDepartment", guards=[can_create])
-    async def create_department(
-        self,
-        db_session: NamedDependency[AsyncSession],
-        current_user: NamedDependency[m.User],
-        company: NamedDependency[m.Business],
-        data: JSONBody[DepartmentCreate],
-    ) -> Department:
-        await self._check_name(db_session, company, data.name)
-        head = await self._head(db_session, company, data.head_id)
-        department = m.Department(business_id=company.id, name=data.name.strip(), status=data.status)
-        department.business, department.head = company, head
-        department.head_employee_id = head.id if head else None
-        db_session.add(department)
-        await db_session.flush()
-        return Department.from_model(department)
-
-    @patch("/{department_id:uuid}", operation_id="UpdateDepartment", guards=[can_update])
-    async def update_department(
-        self,
-        db_session: NamedDependency[AsyncSession],
-        current_user: NamedDependency[m.User],
-        company: NamedDependency[m.Business],
-        department_id: FromPath[UUID],
-        data: JSONBody[DepartmentUpdate],
-    ) -> Department:
-        department = await _department(db_session, company, department_id)
-        assert department is not None  # noqa: S101
-        changes = data.to_dict()
-        if "name" in changes:
-            await self._check_name(db_session, company, changes["name"], department.id)
-            department.name = changes["name"].strip()
-        if "head_id" in changes:
-            department.head = await self._head(db_session, company, changes["head_id"])
-            department.head_employee_id = department.head.id if department.head else None
-        if "status" in changes:
-            department.status = changes["status"]
-        await db_session.flush()
-        counts = await self._counts(db_session, [department.id])
-        return Department.from_model(department, counts.get(department.id, 0))
-
-    @delete("/{department_id:uuid}", operation_id="DeleteDepartment", guards=[can_delete])
-    async def delete_department(
-        self,
-        db_session: NamedDependency[AsyncSession],
-        current_user: NamedDependency[m.User],
-        company: NamedDependency[m.Business],
-        department_id: FromPath[UUID],
-    ) -> None:
-        """Its employees stay, without a department."""
-        department = await _department(db_session, company, department_id)
-        await db_session.delete(department)
-
-
 # ---------- Employees and salary ----------
 class EmployeeController(Controller):
     path = "/hr/employees"
     tags = ["HR"]
     dependencies = {"list_query": list_query_dependency}
 
-    @get(operation_id="ListEmployees", guards=[can_read])
+    @get("/me", operation_id="GetHrViewer")
+    async def hr_viewer(
+        self,
+        db_session: NamedDependency[AsyncSession],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+    ) -> HrViewer:
+        """Whether you see every employee, and your own employee record (if HR linked your account)."""
+        manage = current_user.has_permission(m.AppModule.HR, m.PermissionAction.READ, company.id)
+        own = await db_session.scalar(
+            select(m.Employee).where(m.Employee.business_id == company.id, m.Employee.user_id == current_user.id)
+        )
+        return HrViewer(manage=manage, employee=Employee.from_model(own) if own else None)
+
+    @get(operation_id="ListEmployees")
     async def list_employees(
         self,
         db_session: NamedDependency[AsyncSession],
         current_user: NamedDependency[m.User],
         company: NamedDependency[m.Business],
         list_query: NamedDependency[ListQuery],
-        department: FromQuery[UUID | None] = None,
     ) -> Paginated[Employee]:
+        """Everyone for HR; only yourself otherwise."""
+        own = await _viewer(db_session, current_user, company)
         statement = select(m.Employee).where(m.Employee.business_id == company.id, *_employee_search(list_query.search))
+        if own:
+            statement = statement.where(m.Employee.id == own)
         if status := _status(m.EmployeeStatus, list_query.status):
             statement = statement.where(m.Employee.status == status)
-        if department:
-            statement = statement.where(m.Employee.department_id == department)
         items, total = await _page(db_session, statement, list_query, m.Employee.employee_no)
         return _paginated([Employee.from_model(e) for e in items], total, list_query)
 
@@ -309,6 +254,31 @@ class EmployeeController(Controller):
         )
         return [Employee.from_model(e) for e in rows.unique()]
 
+    @get("/accounts", operation_id="ListEmployeeAccounts", guards=[can_read])
+    async def employee_accounts(
+        self,
+        db_session: NamedDependency[AsyncSession],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+    ) -> list[EmployeeAccount]:
+        """Company members who can sign in, for an employee's "Login Account" (with whom each is linked to)."""
+        linked = dict(
+            (
+                await db_session.execute(
+                    select(m.Employee.user_id, m.Employee.id).where(
+                        m.Employee.business_id == company.id, m.Employee.user_id.is_not(None)
+                    )
+                )
+            )
+            .tuples()
+            .all()
+        )
+        return [
+            EmployeeAccount(id=u.id, name=u.name, email=u.email, employee_id=linked.get(u.id))
+            for u in await company_members(db_session, company.id)
+            if not has_placeholder_email(u)
+        ]
+
     @post(operation_id="CreateEmployee", guards=[can_create])
     async def create_employee(
         self,
@@ -320,20 +290,28 @@ class EmployeeController(Controller):
         """The starting salary is the first Salary History entry."""
         number = (data.employee_no or "").strip() or await _next_employee_no(db_session, company)
         await _check_employee_no(db_session, company, number)
-        department = await _department(db_session, company, data.department_id)
+        account = await _account(db_session, company, data.user_id)
+        if account is None and data.email:
+            # The company member with the same email becomes their account, unless already linked.
+            match = await db_session.scalar(select(m.User).where(func.lower(m.User.email) == data.email.lower()))
+            if match and match.membership(company.id):
+                taken = await db_session.scalar(
+                    select(m.Employee.id).where(m.Employee.business_id == company.id, m.Employee.user_id == match.id)
+                )
+                account = None if taken else match
         employee = m.Employee(
             business_id=company.id,
             employee_no=number,
             name=data.name.strip(),
             email=data.email,
             phone=data.phone,
-            department_id=department.id if department else None,
+            user_id=account.id if account else None,
             position=data.position,
             join_date=data.join_date,
             basic_salary=Decimal(str(data.salary)),
             status=data.status,
         )
-        employee.business, employee.department = company, department
+        employee.business, employee.user = company, account
         db_session.add(employee)
         await db_session.flush()
         if data.salary:
@@ -350,7 +328,7 @@ class EmployeeController(Controller):
             )
         return Employee.from_model(employee)
 
-    @get("/{employee_id:uuid}", operation_id="GetEmployee", guards=[can_read])
+    @get("/{employee_id:uuid}", operation_id="GetEmployee")
     async def get_employee(
         self,
         db_session: NamedDependency[AsyncSession],
@@ -358,6 +336,9 @@ class EmployeeController(Controller):
         company: NamedDependency[m.Business],
         employee_id: FromPath[UUID],
     ) -> Employee:
+        own = await _viewer(db_session, current_user, company)
+        if own and own != employee_id:
+            raise NotFoundException(detail="Employee not found")
         return Employee.from_model(await _employee(db_session, company, employee_id))
 
     @patch("/{employee_id:uuid}", operation_id="UpdateEmployee", guards=[can_update])
@@ -374,9 +355,9 @@ class EmployeeController(Controller):
         if "employee_no" in changes:
             changes["employee_no"] = changes["employee_no"].strip()
             await _check_employee_no(db_session, company, changes["employee_no"], employee.id)
-        if "department_id" in changes:
-            employee.department = await _department(db_session, company, changes.pop("department_id"))
-            employee.department_id = employee.department.id if employee.department else None
+        if "user_id" in changes:
+            employee.user = await _account(db_session, company, changes.pop("user_id"), employee.id)
+            employee.user_id = employee.user.id if employee.user else None
         for key, value in changes.items():
             setattr(employee, key, value.strip() if key == "name" else value)
         await db_session.flush()
@@ -398,12 +379,61 @@ class EmployeeController(Controller):
             raise ApplicationConflictError(
                 f"{employee.name} has payroll records and can't be deleted. Set them Inactive instead."
             )
-        await db_session.execute(
-            m.Department.__table__.update()
-            .where(m.Department.head_employee_id == employee.id)
-            .values(head_employee_id=None)
-        )
         await db_session.delete(employee)
+
+    @post("/{employee_id:uuid}/login", operation_id="CreateEmployeeLogin", guards=[can_create], status_code=200)
+    async def create_login(
+        self,
+        db_session: NamedDependency[AsyncSession],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        employee_id: FromPath[UUID],
+    ) -> EmployeeLogin:
+        """Give an employee a sign-in account from their name, email and phone, and link it ("Login Account").
+
+        The account joins this company with the Staff role (an admin can change it in Settings → Users) and a
+        temporary password, shown once. If an account with that email exists, it is linked instead (and joins
+        this company as Staff if it wasn't a member), keeping its password.
+        """
+        employee = await _employee(db_session, company, employee_id)
+        if employee.user_id:
+            raise ApplicationConflictError(f"{employee.name} already has a login account")
+        if not employee.email:
+            raise ApplicationClientError(f"Add {employee.name}'s email first: it is their sign-in name")
+        user = await db_session.scalar(select(m.User).where(func.lower(m.User.email) == employee.email.lower()))
+        password = None
+        if user is not None:
+            taken = await db_session.scalar(
+                select(m.Employee.name).where(m.Employee.business_id == company.id, m.Employee.user_id == user.id)
+            )
+            if taken:
+                raise ApplicationConflictError(f"{user.email} is already the account of {taken}")
+            if not (user.is_superuser or user.membership(company.id)):
+                role = await company_role(db_session, company.id, LOGIN_ROLE)
+                db_session.add(m.Membership(user_id=user.id, business_id=company.id, role_id=role.id))
+        else:
+            role = await company_role(db_session, company.id, LOGIN_ROLE)
+            password = secrets.token_urlsafe(9)
+            user = m.User(
+                email=employee.email,
+                name=employee.name,
+                hashed_password=await crypt.get_password_hash(password),
+                phones=[employee.phone] if employee.phone else [],
+                status=m.RecordStatus.ACTIVE,
+                default_business_id=company.id,
+            )
+            user.memberships = [m.Membership(business_id=company.id, role_id=role.id)]
+            db_session.add(user)
+            await db_session.flush()
+        employee.user_id, employee.user = user.id, user
+        await db_session.flush()
+        return EmployeeLogin(
+            employee=Employee.from_model(employee),
+            name=user.name,
+            email=user.email,
+            temporary_password=password,
+            existing_account=password is None,
+        )
 
     @post("/{employee_id:uuid}/salary", operation_id="ChangeSalary", guards=[can_approve])
     async def change_salary(
@@ -441,7 +471,7 @@ class SalaryHistoryController(Controller):
     tags = ["HR"]
     dependencies = {"list_query": list_query_dependency}
 
-    @get(operation_id="ListSalaryHistory", guards=[can_read])
+    @get(operation_id="ListSalaryHistory")
     async def list_salary_history(
         self,
         db_session: NamedDependency[AsyncSession],
@@ -450,7 +480,9 @@ class SalaryHistoryController(Controller):
         list_query: NamedDependency[ListQuery],
         employee: FromQuery[UUID | None] = None,
     ) -> Paginated[SalaryChange]:
-        """Newest first. Read-only: entries are written when a salary is set or changed."""
+        """Newest first. Read-only: entries are written when a salary is set or changed. Only yours unless HR."""
+        own = await _viewer(db_session, current_user, company)
+        employee = own or employee
         statement = self._statement(company, list_query, employee)
         items, total = await _page(db_session, statement, list_query, *self.ORDER)
         return _paginated([SalaryChange.from_model(c) for c in items], total, list_query)
@@ -466,7 +498,7 @@ class SalaryHistoryController(Controller):
         )
         return statement.where(m.SalaryChange.employee_id == employee) if employee else statement
 
-    @get("/export", operation_id="ExportSalaryHistory", guards=[can_read])
+    @get("/export", operation_id="ExportSalaryHistory")
     async def export_salary_history(
         self,
         db_session: NamedDependency[AsyncSession],
@@ -476,12 +508,13 @@ class SalaryHistoryController(Controller):
         employee: FromQuery[UUID | None] = None,
     ) -> Response[bytes]:
         """Every entry matching the table's search (and employee), as an Excel file."""
+        own = await _viewer(db_session, current_user, company)
+        employee = own or employee
         rows = await db_session.scalars(self._statement(company, list_query, employee).order_by(*self.ORDER))
         today, zone = company_today(company)
         columns = [
             xlsx.Column("Employee ID", width=12),
             xlsx.Column("Employee", width=24),
-            xlsx.Column("Department", width=18),
             xlsx.Column(f"Previous Salary ({company.currency})", "money", 20),
             xlsx.Column(f"New Salary ({company.currency})", "money", 20),
             xlsx.Column(f"Change ({company.currency})", "money", 16),
@@ -495,7 +528,6 @@ class SalaryHistoryController(Controller):
             (
                 c.employee.employee_no,
                 c.employee.name,
-                c.employee.department.name if c.employee.department else None,
                 c.previous_salary,
                 c.new_salary,
                 None if c.previous_salary is None else c.new_salary - c.previous_salary,
@@ -534,7 +566,7 @@ class AttendanceController(Controller):
         if exists:
             raise ApplicationConflictError(f"There is already attendance for this employee on {day:%d %b %Y}")
 
-    @get(operation_id="ListAttendance", guards=[can_read])
+    @get(operation_id="ListAttendance")
     async def list_attendance(
         self,
         db_session: NamedDependency[AsyncSession],
@@ -545,7 +577,9 @@ class AttendanceController(Controller):
         employee: FromQuery[UUID | None] = None,
         month: FromQuery[Month | None] = None,
     ) -> Paginated[Attendance]:
-        """Newest day first. `day` or `month` ("2026-12") narrows it to that day or month."""
+        """Newest day first. `day` or `month` ("2026-12") narrows it to that day or month. Only yours unless HR."""
+        own = await _viewer(db_session, current_user, company)
+        employee = own or employee
         statement = (
             select(m.Attendance)
             .join(m.Employee, m.Attendance.employee_id == m.Employee.id)
@@ -637,7 +671,6 @@ class AttendanceController(Controller):
                 employee_id=e.id,
                 employee_no=e.employee_no,
                 employee=e.name,
-                department=e.department.name if e.department else None,
                 attendance=Attendance.from_model(saved[e.id]) if e.id in saved else None,
                 on_leave=leave.get(e.id),
             )
@@ -771,7 +804,7 @@ class LeaveController(Controller):
         )
         return {(type_id, status.value): float(days) for type_id, status, days in rows.tuples()}
 
-    @get(operation_id="ListLeaveRequests", guards=[can_read])
+    @get(operation_id="ListLeaveRequests")
     async def list_leave(
         self,
         db_session: NamedDependency[AsyncSession],
@@ -780,7 +813,9 @@ class LeaveController(Controller):
         list_query: NamedDependency[ListQuery],
         employee: FromQuery[UUID | None] = None,
     ) -> Paginated[LeaveRequest]:
-        """Pending first, then newest."""
+        """Pending first, then newest. Only yours unless HR."""
+        own = await _viewer(db_session, current_user, company)
+        employee = own or employee
         statement = (
             select(m.LeaveRequest)
             .join(m.Employee, m.LeaveRequest.employee_id == m.Employee.id)
@@ -796,13 +831,14 @@ class LeaveController(Controller):
         )
         return _paginated([LeaveRequest.from_model(r) for r in items], total, list_query)
 
-    @get("/types", operation_id="ListLeaveTypes", guards=[can_read])
+    @get("/types", operation_id="ListLeaveTypes")
     async def list_types(
         self,
         db_session: NamedDependency[AsyncSession],
         current_user: NamedDependency[m.User],
         company: NamedDependency[m.Business],
     ) -> list[LeaveType]:
+        await _viewer(db_session, current_user, company)
         rows = await db_session.scalars(
             select(m.LeaveType).where(m.LeaveType.business_id == company.id).order_by(m.LeaveType.name)
         )
@@ -872,7 +908,7 @@ class LeaveController(Controller):
             raise ApplicationConflictError(f"{leave_type.name} is used by leave requests and can't be deleted")
         await db_session.delete(leave_type)
 
-    @get("/balance", operation_id="GetLeaveBalance", guards=[can_read])
+    @get("/balance", operation_id="GetLeaveBalance")
     async def leave_balance(
         self,
         db_session: NamedDependency[AsyncSession],
@@ -881,7 +917,10 @@ class LeaveController(Controller):
         employee: FromQuery[UUID],
         year: FromQuery[int | None] = None,
     ) -> list[LeaveBalance]:
-        """Days used (approved) and pending per leave type in the year (default: this year)."""
+        """Days used (approved) and pending per leave type in the year (default: this year). Yours unless HR."""
+        own = await _viewer(db_session, current_user, company)
+        if own and own != employee:
+            raise NotFoundException(detail="Employee not found")
         await _employee(db_session, company, employee)
         used = await self._used(db_session, employee, year or company_today(company)[0].year)
         types = await db_session.scalars(
@@ -1076,7 +1115,7 @@ class PayrollController(Controller):
         if row.status != m.PayrollStatus.PENDING:
             raise ApplicationClientError(f"{row.employee.name}'s payroll is already paid")
 
-    @get(operation_id="ListPayroll", guards=[can_read])
+    @get(operation_id="ListPayroll")
     async def list_payroll(
         self,
         db_session: NamedDependency[AsyncSession],
@@ -1086,7 +1125,9 @@ class PayrollController(Controller):
         month: FromQuery[Month | None] = None,
         employee: FromQuery[UUID | None] = None,
     ) -> Paginated[PayrollRecord]:
-        statement = self._statement(company, list_query, month, employee)
+        """Only yours unless HR."""
+        own = await _viewer(db_session, current_user, company)
+        statement = self._statement(company, list_query, month, own or employee)
         items, total = await _page(db_session, statement, list_query, *self.ORDER)
         return _paginated([PayrollRecord.from_model(p) for p in items], total, list_query)
 
@@ -1107,7 +1148,7 @@ class PayrollController(Controller):
             statement = statement.where(m.PayrollRecord.employee_id == employee)
         return statement
 
-    @get("/export", operation_id="ExportPayroll", guards=[can_read])
+    @get("/export", operation_id="ExportPayroll")
     async def export_payroll(
         self,
         db_session: NamedDependency[AsyncSession],
@@ -1118,12 +1159,13 @@ class PayrollController(Controller):
         employee: FromQuery[UUID | None] = None,
     ) -> Response[bytes]:
         """Every line matching the table's filters (month, status, search), as an Excel file with totals."""
+        own = await _viewer(db_session, current_user, company)
+        employee = own or employee
         rows = await db_session.scalars(self._statement(company, list_query, month, employee).order_by(*self.ORDER))
         currency = company.currency
         columns = [
             xlsx.Column("Employee ID", width=12),
             xlsx.Column("Employee", width=24),
-            xlsx.Column("Department", width=18),
             xlsx.Column("Month", width=10),
             xlsx.Column(f"Basic Salary ({currency})", "money", 18, total=True),
             xlsx.Column(f"Allowances ({currency})", "money", 16, total=True),
@@ -1141,7 +1183,6 @@ class PayrollController(Controller):
             (
                 p.employee.employee_no,
                 p.employee.name,
-                p.employee.department.name if p.employee.department else None,
                 p.period_month.strftime("%Y-%m"),
                 p.basic,
                 p.allowance,
@@ -1161,7 +1202,7 @@ class PayrollController(Controller):
         content = xlsx.workbook("Payroll", columns, data, f"{company.name} · Payroll · {period}")
         return xlsx.download(content, f"payroll-{company.slug}-{month or 'all'}.xlsx")
 
-    @get("/summary", operation_id="GetPayrollSummary", guards=[can_read])
+    @get("/summary", operation_id="GetPayrollSummary")
     async def payroll_summary(
         self,
         db_session: NamedDependency[AsyncSession],
@@ -1169,10 +1210,16 @@ class PayrollController(Controller):
         company: NamedDependency[m.Business],
         month: FromQuery[Month],
     ) -> PayrollSummary:
+        """The month's totals: yours only unless HR."""
+        own = await _viewer(db_session, current_user, company)
         rows = await db_session.execute(
             select(m.PayrollRecord.status, func.count(), func.coalesce(func.sum(m.PayrollRecord.net_pay), 0))
             .join(m.Employee, m.PayrollRecord.employee_id == m.Employee.id)
-            .where(m.Employee.business_id == company.id, m.PayrollRecord.period_month == _month(month)[0])
+            .where(
+                m.Employee.business_id == company.id,
+                m.PayrollRecord.period_month == _month(month)[0],
+                m.PayrollRecord.employee_id == own if own else True,
+            )
             .group_by(m.PayrollRecord.status)
         )
         by_status = {status: (count, float(total)) for status, count, total in rows.tuples()}

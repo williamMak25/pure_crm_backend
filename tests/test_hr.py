@@ -1,10 +1,10 @@
-"""HR & Payroll: departments, employees and salary history, attendance, leave and the monthly payroll run."""
+"""HR & Payroll: employees and salary history, attendance, leave, the monthly payroll run and own-records access."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from tests.conftest import ADMIN, MANAGER, SALES, use_company
+from tests.conftest import ADMIN, CONSULTANT, MANAGER, SALES, use_company
 from tests.test_auth import login
 from tests.test_crm import unique
 
@@ -19,24 +19,16 @@ async def _employee(client: AsyncTestClient[Litestar], **body: object) -> dict:
     return response.json()
 
 
-async def test_departments_employees_and_salary_history(client: AsyncTestClient[Litestar]) -> None:
+async def test_employees_and_salary_history(client: AsyncTestClient[Litestar]) -> None:
     await login(client, ADMIN)
     use_company(client, "PURE Education")
-    department = (await client.post("/api/hr/departments", json={"name": unique("Dept")})).json()
-    assert (await client.post("/api/hr/departments", json={"name": department["name"]})).status_code == 409
-
-    first = await _employee(client, departmentId=department["id"], salary=500000, joinDate="2026-01-05")
-    second = await _employee(client, departmentId=department["id"])
-    assert first["employeeNo"].startswith("EMP-") and first["department"] == department["name"]
+    first = await _employee(client, salary=500000, joinDate="2026-01-05")
+    second = await _employee(client)
+    assert first["employeeNo"].startswith("EMP-") and first["userId"] is None
     assert int(second["employeeNo"][4:]) == int(first["employeeNo"][4:]) + 1
     taken = await client.post("/api/hr/employees", json={"name": "Dup", "employeeNo": first["employeeNo"]})
     assert taken.status_code == 409
-
-    await client.patch(f"/api/hr/departments/{department['id']}", json={"headId": first["id"]})
-    listed = (await client.get("/api/hr/departments", params={"search": department["name"]})).json()["items"]
-    assert listed[0]["head"] == first["name"] and listed[0]["employees"] == 2
-    in_dept = (await client.get("/api/hr/employees", params={"department": department["id"]})).json()
-    assert in_dept["total"] == 2
+    assert (await client.get("/api/hr/departments")).status_code == 404  # departments were removed
 
     # The starting salary and each change are in Salary History; the employee's salary follows.
     raised = await client.post(
@@ -215,18 +207,105 @@ async def test_excel_exports(client: AsyncTestClient[Litestar]) -> None:
     sheet = load_workbook(BytesIO(response.content)).active
     rows = [[c.value for c in row] for row in sheet.iter_rows()]
     assert rows[0][0] == "Anime House · Payroll · February 2026"
-    assert rows[2][:5] == ["Employee ID", "Employee", "Department", "Month", "Basic Salary (MMK)"]
-    assert rows[3][1] == employee["name"] and rows[3][4] == 1200 and rows[3][11] == "Pending"
-    assert rows[4][0] == "Total" and rows[4][10] == "=SUM(K4:K4)"
+    assert rows[2][:4] == ["Employee ID", "Employee", "Month", "Basic Salary (MMK)"]
+    assert rows[3][1] == employee["name"] and rows[3][3] == 1200 and rows[3][10] == "Pending"
+    assert rows[4][0] == "Total" and rows[4][9] == "=SUM(J4:J4)"
 
     history = await client.get("/api/hr/salary-history/export", params={"employee": employee["id"]})
     assert history.status_code == 200
     sheet = load_workbook(BytesIO(history.content)).active
     entries = [[c.value for c in row] for row in sheet.iter_rows(min_row=4)]
-    assert [(e[3], e[4], e[5], e[7]) for e in entries] == [
+    assert [(e[2], e[3], e[4], e[6]) for e in entries] == [
         (1000, 1200, 200, "Promotion"),
         (None, 1000, None, "Starting salary"),
     ]
 
     await login(client, SALES)
     assert (await client.get("/api/hr/payroll/export")).status_code == 403
+
+
+async def test_employees_see_only_their_own_records(client: AsyncTestClient[Litestar]) -> None:
+    """A role without HR access sees nothing until HR links their account; then only their own records."""
+    me = await login(client, CONSULTANT)
+    use_company(client, "PURE Education")
+    assert (await client.get("/api/hr/employees/me")).json() == {"manage": False, "employee": None}
+    assert (await client.get("/api/hr/payroll")).status_code == 403
+
+    await login(client, ADMIN)
+    accounts = {a["email"]: a for a in (await client.get("/api/hr/employees/accounts")).json()}
+    assert accounts[CONSULTANT[0]]["employeeId"] is None
+    # Adding an employee with a member's email links that account.
+    mine = await _employee(client, email=CONSULTANT[0], salary=900, joinDate="2025-01-01")
+    other = await _employee(client, salary=800, joinDate="2025-01-01")
+    assert mine["userId"] == me["id"] and mine["account"] == CONSULTANT[0]
+    linked_twice = await client.patch(f"/api/hr/employees/{other['id']}", json={"userId": me["id"]})
+    assert linked_twice.status_code == 409
+    await client.post("/api/hr/payroll/run", json={"month": "2026-03"})
+    unpaid = next(t["id"] for t in (await client.get("/api/hr/leaves/types")).json() if t["name"] == "Unpaid Leave")
+    for employee in (mine, other):
+        await client.post(
+            "/api/hr/leaves",
+            json={
+                "employeeId": employee["id"],
+                "leaveTypeId": unpaid,
+                "startDate": "2026-04-06",
+                "endDate": "2026-04-06",
+            },
+        )
+
+    await login(client, CONSULTANT)
+    viewer = (await client.get("/api/hr/employees/me")).json()
+    assert viewer["manage"] is False and viewer["employee"]["id"] == mine["id"]
+    for path in ("/api/hr/employees", "/api/hr/payroll", "/api/hr/salary-history", "/api/hr/leaves"):
+        items = (await client.get(path, params={"pageSize": 100})).json()["items"]
+        ids = {i.get("employeeId", i["id"]) for i in items}
+        assert ids == {mine["id"]}, path
+    # Asking for someone else's records still returns only your own (or nothing).
+    others = await client.get("/api/hr/payroll", params={"employee": other["id"]})
+    assert {p["employeeId"] for p in others.json()["items"]} == {mine["id"]}
+    assert (await client.get(f"/api/hr/employees/{other['id']}")).status_code == 404
+    assert (await client.get("/api/hr/leaves/balance", params={"employee": other["id"]})).status_code == 404
+    summary = (await client.get("/api/hr/payroll/summary", params={"month": "2026-03"})).json()
+    assert summary["employees"] == 1 and summary["total"] == 900
+    # Read-only: HR screens for everyone, and every change, are still refused.
+    assert (await client.get("/api/hr/employees/options")).status_code == 403
+    assert (await client.get("/api/hr/attendance/sheet", params={"day": "2026-04-06"})).status_code == 403
+    assert (await client.post("/api/hr/employees", json={"name": "Nope"})).status_code == 403
+    assert (await client.post("/api/hr/payroll/run", json={"month": "2026-03"})).status_code == 403
+
+    await login(client, ADMIN)
+    await client.patch(f"/api/hr/employees/{mine['id']}", json={"userId": None})
+    await login(client, CONSULTANT)
+    assert (await client.get("/api/hr/employees")).status_code == 403
+
+
+async def test_create_login_for_employee(client: AsyncTestClient[Litestar]) -> None:
+    await login(client, ADMIN)
+    use_company(client, "GPM")
+    email = f"{unique('login').replace(' ', '.').lower()}@test.local"
+    no_email = await _employee(client)
+    assert (await client.post(f"/api/hr/employees/{no_email['id']}/login")).status_code == 400
+
+    employee = await _employee(client, email=email, phone="09 111")
+    created = await client.post(f"/api/hr/employees/{employee['id']}/login")
+    assert created.status_code == 200, created.text
+    body = created.json()
+    assert body["email"] == email and body["temporaryPassword"] and body["existingAccount"] is False
+    assert body["employee"]["account"] == email
+    assert (await client.post(f"/api/hr/employees/{employee['id']}/login")).status_code == 409
+
+    # The new login signs in as Staff and sees only their own HR records.
+    member = next(u for u in (await client.get("/api/settings/users", params={"search": email})).json()["items"])
+    assert member["role"] == "Staff"
+    await login(client, (email, body["temporaryPassword"]))
+    use_company(client, "GPM")
+    mine = (await client.get("/api/hr/employees")).json()["items"]
+    assert [e["id"] for e in mine] == [employee["id"]]
+
+    # An existing account with the employee's email (here: another company's member) is linked, not recreated.
+    await login(client, ADMIN)
+    use_company(client, "Anime House")
+    twin = await _employee(client, email=email)
+    linked = (await client.post(f"/api/hr/employees/{twin['id']}/login")).json()
+    assert linked["temporaryPassword"] is None and linked["existingAccount"] is True
+    assert linked["employee"]["userId"] == body["employee"]["userId"]

@@ -48,11 +48,12 @@ from app.db.models._files import StoredFile
 from app.db.models._finance import FinanceAccount, FinanceCategory, FinanceTransaction, IncomeExpense
 from app.db.models._hr import (
     Attendance,
-    Department,
     Employee,
+    KpiTarget,
     LeaveRequest,
     LeaveType,
     PayrollRecord,
+    PerformanceReview,
     SalaryChange,
 )
 from app.db.models._invoices import Invoice, InvoiceEvent, Payment
@@ -98,7 +99,6 @@ __all__ = (
     "Contact",
     "ContactStatus",
     "Deal",
-    "Department",
     "DocumentSequence",
     "Employee",
     "EmployeeStatus",
@@ -119,6 +119,8 @@ __all__ = (
     "PayrollRecord",
     "PayrollStatus",
     "SalaryChange",
+    "KpiTarget",
+    "PerformanceReview",
     "PermissionAction",
     "PipelineStage",
     "Product",

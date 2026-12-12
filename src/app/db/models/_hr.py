@@ -21,6 +21,7 @@ from sqlalchemy import (
     Time,
     UniqueConstraint,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.models._base import BusinessScopedMixin, Money
@@ -30,7 +31,6 @@ from app.db.models._enums import (
     EmployeeStatus,
     PaymentMethod,
     PayrollStatus,
-    RecordStatus,
     pg_enum,
 )
 
@@ -38,39 +38,18 @@ if TYPE_CHECKING:
     from app.db.models._accounts import User
 
 
-class Department(BusinessScopedMixin, UUIDv7AuditBase):
-    __tablename__ = "department"
-    __table_args__ = (UniqueConstraint("business_id", "name", name="uq_department_business_name"),)
-
-    head_employee_id: Mapped[UUID | None] = mapped_column(
-        # department <-> employee reference each other, so this FK is added after both tables exist
-        ForeignKey("employee.id", ondelete="SET NULL", use_alter=True, name="fk_department_head_employee_id"),
-        default=None,
-    )
-    name: Mapped[str] = mapped_column(String(100))
-    status: Mapped[RecordStatus] = mapped_column(
-        pg_enum(RecordStatus, "record_status"), default=RecordStatus.ACTIVE, server_default=RecordStatus.ACTIVE.value
-    )
-
-    head: Mapped[Employee | None] = relationship(foreign_keys=[head_employee_id], lazy="joined")
-
-
 class Employee(BusinessScopedMixin, UUIDv7AuditBase):
     __tablename__ = "employee"
     __table_args__ = (
         UniqueConstraint("business_id", "employee_no", name="uq_employee_business_no"),
+        UniqueConstraint("business_id", "user_id", name="uq_employee_business_user"),
         CheckConstraint("basic_salary >= 0", name="basic_salary_positive"),
         Index("ix_employee_business_status", "business_id", "status"),
         Index("ix_employee_name_trgm", "name", postgresql_using="gin", postgresql_ops={"name": "gin_trgm_ops"}),
     )
 
-    department_id: Mapped[UUID | None] = mapped_column(
-        ForeignKey("department.id", ondelete="SET NULL"), index=True, default=None
-    )
-    user_id: Mapped[UUID | None] = mapped_column(
-        ForeignKey("user_account.id", ondelete="SET NULL"), unique=True, default=None
-    )
-    """Set when the employee can also log in."""
+    user_id: Mapped[UUID | None] = mapped_column(ForeignKey("user_account.id", ondelete="SET NULL"), default=None)
+    """Their sign-in account: they then see their own HR records (one employee per account and company)."""
     employee_no: Mapped[str] = mapped_column(String(50))
     name: Mapped[str] = mapped_column(String(200))
     email: Mapped[str | None] = mapped_column(String(320), default=None)
@@ -84,7 +63,7 @@ class Employee(BusinessScopedMixin, UUIDv7AuditBase):
         server_default=EmployeeStatus.ACTIVE.value,
     )
 
-    department: Mapped[Department | None] = relationship(foreign_keys=[department_id], lazy="joined")
+    user: Mapped[User | None] = relationship(lazy="joined")
 
 
 class Attendance(UUIDv7AuditBase):
@@ -208,3 +187,51 @@ class SalaryChange(BusinessScopedMixin, UUIDv7AuditBase):
 
     employee: Mapped[Employee] = relationship(lazy="joined", innerjoin=True)
     approved_by: Mapped[User | None] = relationship(lazy="joined")
+
+
+class KpiTarget(BusinessScopedMixin, UUIDv7AuditBase):
+    """One KPI an employee is measured on in a month: the target and its weight. The actual is counted by
+    the system (`app.domain.hr.performance.METRICS`)."""
+
+    __tablename__ = "kpi_target"
+    __table_args__ = (
+        UniqueConstraint("employee_id", "period_month", "metric", name="uq_kpi_target_employee_month_metric"),
+        CheckConstraint("extract(day from period_month) = 1", name="period_is_month_start"),
+        CheckConstraint("target >= 0", name="target_positive"),
+        CheckConstraint("weight BETWEEN 1 AND 100", name="weight_range"),
+        Index("ix_kpi_target_business_month", "business_id", "period_month"),
+    )
+
+    employee_id: Mapped[UUID] = mapped_column(ForeignKey("employee.id", ondelete="CASCADE"))
+    period_month: Mapped[date] = mapped_column(Date)
+    metric: Mapped[str] = mapped_column(String(50))
+    target: Mapped[Decimal] = mapped_column(Numeric(16, 2))
+    weight: Mapped[int] = mapped_column(Integer)
+    """Percent; an employee's weights for a month add up to 100."""
+    set_by_id: Mapped[UUID | None] = mapped_column(ForeignKey("user_account.id", ondelete="SET NULL"), default=None)
+
+
+class PerformanceReview(BusinessScopedMixin, UUIDv7AuditBase):
+    """A quarterly review by a manager: competency ratings and comments, combined with the quarter's KPI score.
+    Locked once submitted; the employee sees it only then."""
+
+    __tablename__ = "performance_review"
+    __table_args__ = (
+        UniqueConstraint("employee_id", "quarter_start", name="uq_performance_review_employee_quarter"),
+        Index("ix_performance_review_business_quarter", "business_id", "quarter_start"),
+    )
+
+    employee_id: Mapped[UUID] = mapped_column(ForeignKey("employee.id", ondelete="CASCADE"))
+    quarter_start: Mapped[date] = mapped_column(Date)
+    """First day of the quarter (1 Jan, 1 Apr, 1 Jul or 1 Oct)."""
+    ratings: Mapped[dict[str, int]] = mapped_column(JSONB, default=dict, server_default="{}")
+    """Competency -> 1..5."""
+    comments: Mapped[str | None] = mapped_column(Text, default=None)
+    kpi_score: Mapped[Decimal | None] = mapped_column(Numeric(6, 2), default=None)
+    """The quarter's KPI score (%) when submitted; None when no KPI targets were set."""
+    final_score: Mapped[Decimal | None] = mapped_column(Numeric(6, 2), default=None)
+    reviewer_id: Mapped[UUID | None] = mapped_column(ForeignKey("user_account.id", ondelete="SET NULL"), default=None)
+    submitted_at: Mapped[datetime | None] = mapped_column(DateTimeUTC(timezone=True), default=None)
+
+    employee: Mapped[Employee] = relationship(lazy="joined", innerjoin=True)
+    reviewer: Mapped[User | None] = relationship(lazy="joined")
