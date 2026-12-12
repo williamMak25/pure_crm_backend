@@ -370,6 +370,8 @@ class DealDetail(Deal):
     """The lead's priority universities."""
     status: m.LeadStatus | None
     """The lead's status (Qualified, Won, Lost...). None when the card's contact is not a lead."""
+    intake: str | None = None
+    lost_reason: str | None = None
 
     @classmethod
     def from_model(cls, d: m.Deal) -> DealDetail:  # type: ignore[override]
@@ -386,6 +388,8 @@ class DealDetail(Deal):
             university=Ref(id=d.university.id, name=d.university.name) if d.university else None,
             **(priority_universities(d.contact) if d.contact else dict.fromkeys(PRIORITY_UNIVERSITIES)),
             status=d.contact.lead_status if d.contact and d.contact.kind == m.ContactKind.LEAD else None,
+            intake=d.intake,
+            lost_reason=d.lost_reason,
         )
 
 
@@ -435,6 +439,8 @@ class DealUpdate(CamelizedBaseStruct, omit_defaults=True):
     """The follow-up is done: clears the date and logs it as "Done" (not "empty")."""
     consultant_id: UUID | None | msgspec.UnsetType = msgspec.UNSET
     opened_at: dt.datetime | msgspec.UnsetType = msgspec.UNSET
+    intake: Annotated[str, msgspec.Meta(max_length=100)] | None | msgspec.UnsetType = msgspec.UNSET
+    lost_reason: Annotated[str, msgspec.Meta(max_length=300)] | None | msgspec.UnsetType = msgspec.UNSET
     university_id: UUID | None | msgspec.UnsetType = msgspec.UNSET
     first_university_id: UUID | None | msgspec.UnsetType = msgspec.UNSET
     second_university_id: UUID | None | msgspec.UnsetType = msgspec.UNSET

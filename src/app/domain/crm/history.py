@@ -37,6 +37,8 @@ FIELDS = {
     "rating": "Priority",
     "amount": "Amount",
     "opened_at": "Created on",
+    "intake": "Intake",
+    "lost_reason": "Lost reason",
 }
 """Tracked fields and the label shown in the log. Card position (drag order) is not tracked."""
 
@@ -71,6 +73,8 @@ def snapshot(deal: m.Deal) -> Snapshot:
         "amount": f"{deal.amount:f}".rstrip("0").rstrip(".") if deal.amount is not None else None,
         # Minutes: the form edits "Created On" to the minute.
         "opened_at": deal.opened_at.replace(second=0, microsecond=0).isoformat() if deal.opened_at else None,
+        "intake": deal.intake,
+        "lost_reason": deal.lost_reason,
     }
 
 

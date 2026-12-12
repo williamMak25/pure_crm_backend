@@ -11,9 +11,11 @@ from uuid import UUID
 
 from advanced_alchemy.filters import LimitOffset, OrderBy
 from litestar import Controller, Request, delete, get, patch, post
+from litestar.datastructures import UploadFile
 from litestar.di import NamedDependency, Provide
+from litestar.enums import RequestEncodingType
 from litestar.exceptions import ClientException, NotFoundException
-from litestar.params import FromPath, FromQuery, JSONBody, QueryParameter
+from litestar.params import Body, FromPath, FromQuery, JSONBody, QueryParameter
 from litestar.status_codes import HTTP_409_CONFLICT
 from sqlalchemy import String, cast, exists, func, or_, select
 
@@ -21,7 +23,7 @@ from app.db import models as m
 from app.domain.accounts.guards import requires_company_super_admin, requires_permission
 from app.domain.accounts.members import add_member, has_placeholder_email
 from app.domain.accounts.schemas import UserSummary
-from app.domain.crm import history
+from app.domain.crm import history, odoo_import
 from app.domain.crm.filters import (
     MEASURES,
     NONE,
@@ -662,6 +664,22 @@ class PipelineController(Controller):
         user = await add_member(session, company, name=name, role_name=SALES_ROLE, prefix="sales")
         user = await session.get_one(m.User, user.id, populate_existing=True)
         return _person(user, company.id, {}, {user.id})
+
+    @post("/pipeline/import", operation_id="ImportOdooPipeline", guards=[can_create], status_code=200)
+    async def import_odoo(
+        self,
+        deals_service: NamedDependency[DealService],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        data: Annotated[UploadFile, Body(media_type=RequestEncodingType.MULTI_PART)],
+        dry_run: Annotated[bool, QueryParameter(query="dryRun")] = True,
+    ) -> odoo_import.OdooImportResult:
+        """ "Import from Odoo": cards from an Odoo pipeline export (.xlsx). `dryRun` (default) only previews."""
+        rows = odoo_import.read_rows(await data.read())
+        if not rows:
+            raise ApplicationClientError("The file has no opportunities")
+        session = deals_service.repository.session
+        return await odoo_import.import_rows(session, company, current_user, rows, dry_run=dry_run)
 
     @get("/pipeline", operation_id="GetPipeline", guards=[can_read])
     async def get_pipeline(

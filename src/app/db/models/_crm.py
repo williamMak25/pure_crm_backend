@@ -129,6 +129,9 @@ class Deal(BusinessScopedMixin, UUIDv7AuditBase):
     expected_date: Mapped[date | None] = mapped_column(Date, default=None)
     scheduled: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     position: Mapped[int] = mapped_column(Integer, default=0)
+    intake: Mapped[str | None] = mapped_column(String(100), default=None)
+    """The study intake the student aims for, e.g. "Jan 2027"."""
+    lost_reason: Mapped[str | None] = mapped_column(String(300), default=None)
     consultant_id: Mapped[UUID | None] = mapped_column(
         ForeignKey("user_account.id", ondelete="SET NULL"), index=True, default=None
     )
