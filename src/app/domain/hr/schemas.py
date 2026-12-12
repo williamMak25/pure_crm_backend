@@ -66,7 +66,7 @@ class Employee(CamelizedBaseStruct):
 class EmployeeCreate(CamelizedBaseStruct):
     name: Name
     employee_no: Annotated[str, msgspec.Meta(max_length=50)] | None = None
-    """Blank = the next "EMP-001" number."""
+    """Blank = a random unused "PEM-" number with 4 digits, e.g. PEM-4821."""
     email: Email | None = None
     phone: Phone | None = None
     user_id: UUID | None = None
@@ -110,6 +110,12 @@ class EmployeeLogin(CamelizedBaseStruct):
     temporary_password: str | None
     """None when an account with this email already existed (it was linked, and keeps its password)."""
     existing_account: bool
+
+
+class EmployeeLoginCreate(CamelizedBaseStruct):
+    """Optional body of "Create a new login": the account's role (blank = Staff)."""
+
+    role_id: UUID | None = None
 
 
 class HrViewer(CamelizedBaseStruct):

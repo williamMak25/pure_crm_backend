@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 from typing import TYPE_CHECKING
 
+from app.domain.hr.controllers import EMPLOYEE_PREFIX
 from tests.conftest import ADMIN, CONSULTANT, MANAGER, SALES, use_company
 from tests.test_auth import login
 from tests.test_crm import unique
@@ -24,8 +26,9 @@ async def test_employees_and_salary_history(client: AsyncTestClient[Litestar]) -
     use_company(client, "PURE Education")
     first = await _employee(client, salary=500000, joinDate="2026-01-05")
     second = await _employee(client)
-    assert first["employeeNo"].startswith("EMP-") and first["userId"] is None
-    assert int(second["employeeNo"][4:]) == int(first["employeeNo"][4:]) + 1
+    auto_id = rf"{EMPLOYEE_PREFIX}-[1-9]\d{{3}}"  # prefix + 4 random digits
+    assert re.fullmatch(auto_id, first["employeeNo"]) and first["userId"] is None
+    assert re.fullmatch(auto_id, second["employeeNo"]) and second["employeeNo"] != first["employeeNo"]
     taken = await client.post("/api/hr/employees", json={"name": "Dup", "employeeNo": first["employeeNo"]})
     assert taken.status_code == 409
     assert (await client.get("/api/hr/departments")).status_code == 404  # departments were removed
@@ -203,10 +206,10 @@ async def test_excel_exports(client: AsyncTestClient[Litestar]) -> None:
     response = await client.get("/api/hr/payroll/export", params={"month": "2026-02", "search": employee["name"]})
     assert response.status_code == 200, response.text
     assert response.headers["content-type"].startswith("application/vnd.openxmlformats")
-    assert "payroll-anime-house-2026-02.xlsx" in response.headers["content-disposition"]
+    assert "payroll-pure-education-2026-02.xlsx" in response.headers["content-disposition"]
     sheet = load_workbook(BytesIO(response.content)).active
     rows = [[c.value for c in row] for row in sheet.iter_rows()]
-    assert rows[0][0] == "Anime House · Payroll · February 2026"
+    assert rows[0][0] == "PURE Education · Payroll · February 2026"
     assert rows[2][:4] == ["Employee ID", "Employee", "Month", "Basic Salary (MMK)"]
     assert rows[3][1] == employee["name"] and rows[3][3] == 1200 and rows[3][10] == "Pending"
     assert rows[4][0] == "Total" and rows[4][9] == "=SUM(J4:J4)"
@@ -302,10 +305,31 @@ async def test_create_login_for_employee(client: AsyncTestClient[Litestar]) -> N
     mine = (await client.get("/api/hr/employees")).json()["items"]
     assert [e["id"] for e in mine] == [employee["id"]]
 
-    # An existing account with the employee's email (here: another company's member) is linked, not recreated.
+    # A member who already has the employee's email is linked when the employee is added.
     await login(client, ADMIN)
-    use_company(client, "Anime House")
-    twin = await _employee(client, email=email)
-    linked = (await client.post(f"/api/hr/employees/{twin['id']}/login")).json()
-    assert linked["temporaryPassword"] is None and linked["existingAccount"] is True
-    assert linked["employee"]["userId"] == body["employee"]["userId"]
+    twin_email = f"{unique('twin').replace(' ', '.').lower()}@test.local"
+    roles = {r["name"]: r["id"] for r in (await client.get("/api/settings/roles")).json()}
+    added = await client.post("/api/settings/users", json={"name": "Twin", "email": twin_email, "role": roles["HR"]})
+    twin = await _employee(client, email=twin_email)
+    assert twin["userId"] == added.json()["user"]["id"]
+    assert (await client.post(f"/api/hr/employees/{twin['id']}/login")).status_code == 409
+
+
+async def test_create_login_with_a_role(client: AsyncTestClient[Litestar]) -> None:
+    """ "Create a new login" can pick the role; other than Staff that needs User Management rights."""
+    await login(client, ADMIN)
+    roles = {r["name"]: r["id"] for r in (await client.get("/api/settings/roles")).json()}
+    email = f"{unique('acct').replace(' ', '.').lower()}@test.local"
+    employee = await _employee(client, email=email)
+    made = await client.post(f"/api/hr/employees/{employee['id']}/login", json={"roleId": roles["Accountant"]})
+    assert made.status_code == 200, made.text
+    member = (await client.get("/api/settings/users", params={"search": email})).json()["items"][0]
+    assert member["role"] == "Accountant"
+    await client.post("/api/auth/logout")
+
+    await login(client, MANAGER)  # HR create, Setting read-only: Staff only
+    other = await _employee(client, email=f"m{email}")
+    denied = await client.post(f"/api/hr/employees/{other['id']}/login", json={"roleId": roles["Accountant"]})
+    assert denied.status_code == 403
+    staff = await client.post(f"/api/hr/employees/{other['id']}/login", json={"roleId": roles["Staff"]})
+    assert staff.status_code == 200

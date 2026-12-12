@@ -36,8 +36,19 @@ class Board(CamelizedBaseStruct):
     """Share, change member access and visibility, delete the board."""
 
 
+class ProjectSpace(CamelizedBaseStruct):
+    """An entry in the Projects dropdown (PURE Education, Anime House, GPM…)."""
+
+    id: UUID
+    name: str
+
+
+class ProjectSpaceCreate(CamelizedBaseStruct):
+    name: Title
+
+
 class BoardCreate(CamelizedBaseStruct):
-    """New board in the selected company."""
+    """New board in the selected project."""
 
     title: Title
     visibility: m.Visibility = m.Visibility.WORKSPACE

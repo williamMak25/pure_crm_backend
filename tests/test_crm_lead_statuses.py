@@ -7,7 +7,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from app.lib.email import outbox
-from tests.conftest import ADMIN, SALES, use_company
+from tests.conftest import ADMIN, SALES
 from tests.test_auth import login
 from tests.test_crm import unique
 from tests.test_crm_pipeline_features import today
@@ -26,7 +26,6 @@ async def _board_ids(client: AsyncTestClient[Litestar]) -> set[str]:
 
 async def test_won_lost_and_unqualified(client: AsyncTestClient[Litestar]) -> None:
     await login(client, ADMIN)
-    use_company(client, "PURE Education")
     stages = {s["name"]: s for s in (await client.get("/api/crm/pipeline")).json()}
     lead = (await client.post("/api/crm/leads", json={"name": unique("Status")})).json()
     assert lead["status"] == "Open"
@@ -69,7 +68,6 @@ async def test_won_lost_and_unqualified(client: AsyncTestClient[Litestar]) -> No
 
 async def test_consultants_tab_records_are_pickable(client: AsyncTestClient[Litestar]) -> None:
     await login(client, ADMIN)
-    use_company(client, "PURE Education")
     record = (await client.post("/api/crm/consultants", json={"name": unique("Daw Hla"), "phone": "0911"})).json()
     assert record["userId"]
     people = {p["id"]: p for p in (await client.get("/api/crm/people")).json()}
@@ -104,7 +102,6 @@ async def test_consultants_tab_records_are_pickable(client: AsyncTestClient[Lite
 
 async def test_new_salesperson_by_name_only(client: AsyncTestClient[Litestar]) -> None:
     await login(client, ADMIN)
-    use_company(client, "PURE Education")
     created = await client.post("/api/crm/people", json={"name": unique("Ko Sales")})
     assert created.status_code == 201, created.text
     person = created.json()
@@ -119,7 +116,6 @@ async def test_new_salesperson_by_name_only(client: AsyncTestClient[Litestar]) -
 
 async def test_activities_are_logged_and_notify_the_assignee(client: AsyncTestClient[Litestar]) -> None:
     await login(client, ADMIN)
-    use_company(client, "PURE Education")
     people = {p["name"]: p for p in (await client.get("/api/crm/people")).json()}
     stages = (await client.get("/api/crm/pipeline")).json()
     card = (await client.post(f"/api/crm/pipeline/{stages[0]['id']}/deals", json={"name": unique("Act")})).json()
@@ -147,7 +143,6 @@ async def test_activities_are_logged_and_notify_the_assignee(client: AsyncTestCl
     # The sales person is notified; nobody is notified about their own activity.
     await client.post("/api/auth/logout")
     await login(client, SALES)
-    use_company(client, "PURE Education")
     inbox = (await client.get("/api/notifications")).json()
     note = next(n for n in inbox["items"] if card["name"] in (n["body"] or ""))
     assert note["title"] == "Test Admin assigned you a Call" and not note["read"] and inbox["unread"] >= 1
@@ -158,7 +153,6 @@ async def test_activities_are_logged_and_notify_the_assignee(client: AsyncTestCl
     await client.post("/api/auth/logout")
 
     await login(client, ADMIN)
-    use_company(client, "PURE Education")
     assert not [n for n in (await client.get("/api/notifications")).json()["items"] if "Mine" in (n["body"] or "")]
     await client.patch(f"/api/crm/deal-activities/{activity.json()['id']}", json={"done": True})
     follow_ups = (await client.get("/api/crm/follow-ups")).json()
@@ -170,7 +164,6 @@ async def test_activities_are_logged_and_notify_the_assignee(client: AsyncTestCl
 
 async def test_leads_column_filters(client: AsyncTestClient[Litestar]) -> None:
     await login(client, ADMIN)
-    use_company(client, "PURE Education")
     tag = unique("CMP").replace(" ", "")
     people = {p["name"]: p for p in (await client.get("/api/crm/people")).json()}
     yesterday = (today().date() - timedelta(days=1)).isoformat()
@@ -220,7 +213,6 @@ async def test_leads_column_filters(client: AsyncTestClient[Litestar]) -> None:
 
 async def test_follow_up_done_is_logged_as_done(client: AsyncTestClient[Litestar]) -> None:
     await login(client, ADMIN)
-    use_company(client, "PURE Education")
     lead = (await client.post("/api/crm/leads", json={"name": unique("Done")})).json()
     deal_id = (await client.patch(f"/api/crm/leads/{lead['id']}", json={"status": "Qualified"})).json()["dealId"]
     await client.patch(f"/api/crm/deals/{deal_id}", json={"followUpDate": today().date().isoformat()})
@@ -235,7 +227,6 @@ async def test_follow_up_done_is_logged_as_done(client: AsyncTestClient[Litestar
 
 async def test_send_message_emails_the_contact(client: AsyncTestClient[Litestar]) -> None:
     await login(client, ADMIN)
-    use_company(client, "PURE Education")
     lead = (await client.post("/api/crm/leads", json={"name": unique("Mail"), "email": "student@example.com"})).json()
     deal_id = (await client.patch(f"/api/crm/leads/{lead['id']}", json={"status": "Qualified"})).json()["dealId"]
     url = f"/api/crm/deals/{deal_id}/messages"

@@ -1,7 +1,8 @@
 """Company scoping and list parameters shared by every module.
 
-Each entry in the navbar switcher is a separate company (a `business` row). The frontend sends the
-selected one in the `X-Company` header; every list, create and lookup is limited to it.
+The app works in one company, PURE Education (`MAIN_COMPANY`): every module, role and member belongs to
+it. The other `business` rows (Anime House, GPM, …) are projects: only the Projects module uses them,
+and the frontend sends the project picked there in the `X-Project` header.
 """
 
 from __future__ import annotations
@@ -28,7 +29,15 @@ if TYPE_CHECKING:
     from sqlalchemy.orm import InstrumentedAttribute
 
 COMPANY_HEADER = "x-company"
-"""Company id, name or slug chosen in the navbar switcher."""
+"""Former navbar switcher header. Ignored now: every request works in the main company."""
+PROJECT_HEADER = "x-project"
+"""Project (`business` row) id chosen in the Projects dropdown."""
+
+
+def main_company_slug() -> str:
+    from app.lib.settings import get_settings
+
+    return get_settings().app.MAIN_COMPANY.strip().lower()
 
 
 @dataclass
@@ -54,44 +63,50 @@ def provide_list_query(
     return ListQuery(page=page, page_size=page_size, search=(search or "").strip() or None, status=status or None)
 
 
-def _matches(business: m.Business, ref: str) -> bool:
-    ref = ref.strip().lower()
-    return ref in {str(business.id), business.name.lower(), business.slug}
+def member_company(user: m.User, ref: str | None = None) -> m.Business | None:  # noqa: ARG001
+    """The main company when the user belongs to it. `ref` (the old switcher header) is ignored."""
+    slug = main_company_slug()
+    return next((b for b in user.businesses if b.slug == slug), None)
 
 
-def member_company(user: m.User, ref: str | None) -> m.Business | None:
-    """The user's company named by `ref`, or their default / first company when `ref` is empty."""
-    if ref:
-        return next((b for b in user.businesses if _matches(b, ref)), None)
-    default = next((b for b in user.businesses if b.id == user.default_business_id), None)
-    return default or (user.businesses[0] if user.businesses else None)
-
-
-async def find_company(db_session: AsyncSession, user: m.User, ref: str | None) -> m.Business:
-    """Resolve the selected company and check the user belongs to it (super admins reach every company)."""
-    company = member_company(user, ref)
+async def find_company(db_session: AsyncSession, user: m.User, ref: str | None = None) -> m.Business:  # noqa: ARG001
+    """The main company, checking the user belongs to it (super admins always reach it)."""
+    company = member_company(user)
     if company is not None:
         return company
     if user.is_superuser:
-        statement = select(m.Business).order_by(m.Business.name).limit(1)
-        if ref:
-            try:
-                condition: ColumnElement[bool] = m.Business.id == UUID(ref)
-            except ValueError:
-                condition = or_(
-                    func.lower(m.Business.name) == ref.strip().lower(), m.Business.slug == ref.strip().lower()
-                )
-            statement = select(m.Business).where(condition)
+        statement = select(m.Business).where(m.Business.slug == main_company_slug())
         if (found := (await db_session.execute(statement)).scalar_one_or_none()) is not None:
             return found
-    if ref:
-        raise PermissionDeniedException(detail=f"You are not a member of '{ref}'")
-    raise PermissionDeniedException(detail="You are not a member of any company yet. Ask an administrator to add you.")
+    raise PermissionDeniedException(
+        detail="You are not a member of PURE Education yet. Ask an administrator to add you."
+    )
+
+
+async def find_project(db_session: AsyncSession, company: m.Business, ref: str | None) -> m.Business:
+    """The project picked in the Projects dropdown (any `business` row), else the main company itself."""
+    if not ref or not ref.strip():
+        return company
+    try:
+        condition: ColumnElement[bool] = m.Business.id == UUID(ref.strip())
+    except ValueError:
+        condition = or_(func.lower(m.Business.name) == ref.strip().lower(), m.Business.slug == ref.strip().lower())
+    project = (await db_session.execute(select(m.Business).where(condition))).scalar_one_or_none()
+    if project is None:
+        raise NotFoundException(detail=f"Project '{ref}' not found")
+    return project
 
 
 async def provide_company(request: Request[m.User, Any, Any], db_session: NamedDependency[AsyncSession]) -> m.Business:
     """The company of this request (`company` dependency)."""
-    return await find_company(db_session, request.user, request.headers.get(COMPANY_HEADER))
+    return await find_company(db_session, request.user)
+
+
+async def provide_project(
+    request: Request[m.User, Any, Any], db_session: NamedDependency[AsyncSession], company: NamedDependency[m.Business]
+) -> m.Business:
+    """The project of this request (`project` dependency), from the `X-Project` header."""
+    return await find_project(db_session, company, request.headers.get(PROJECT_HEADER))
 
 
 async def resolve_user(db_session: AsyncSession, ref: str, business_id: UUID) -> m.User:

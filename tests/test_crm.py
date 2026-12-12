@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from tests.conftest import ADMIN, SALES, use_company
+from tests.conftest import ADMIN, SALES
 from tests.test_auth import login
 
 if TYPE_CHECKING:
@@ -45,13 +45,6 @@ async def test_contact_crud(client: AsyncTestClient[Litestar]) -> None:
     assert updated.status_code == 200, updated.text
     assert updated.json()["status"] == "Archived"
 
-    # Another company doesn't see it at all.
-    use_company(client, "GPM")
-    assert (await client.get("/api/crm/contacts", params={"search": name.split()[-1]})).json()["total"] == 0
-    assert (await client.get(f"/api/crm/contacts/{contact['id']}")).status_code == 404
-    assert (await client.delete(f"/api/crm/contacts/{contact['id']}")).status_code == 404
-
-    use_company(client, "PURE Education")
     assert (await client.delete(f"/api/crm/contacts/{contact['id']}")).status_code == 204
     assert (await client.get(f"/api/crm/contacts/{contact['id']}")).status_code == 404
 
@@ -69,19 +62,8 @@ async def test_contact_validation(client: AsyncTestClient[Litestar]) -> None:
     assert bad_status.status_code == 400
 
 
-async def test_member_only_sees_their_company(client: AsyncTestClient[Litestar]) -> None:
-    await login(client, ADMIN)
-    use_company(client, "GPM")
-    gpm = (await client.post("/api/crm/contacts", json={"name": unique("GPM lead")})).json()
-    await client.post("/api/auth/logout")
-
-    await login(client, SALES)  # Staff at PURE Education only
-    use_company(client, "GPM")
-    assert (await client.get("/api/crm/contacts")).status_code == 403
-    assert (await client.post("/api/crm/contacts", json={"name": "X"})).status_code == 403
-
-    use_company(client, "PURE Education")
-    assert (await client.get(f"/api/crm/contacts/{gpm['id']}")).status_code == 404
+async def test_staff_crm_rights(client: AsyncTestClient[Litestar]) -> None:
+    await login(client, SALES)  # Staff at PURE Education
     mine = await client.post("/api/crm/contacts", json={"name": unique("Pure lead")})
     assert mine.status_code == 201
     assert mine.json()["owner"] == "Test Sales"
@@ -101,19 +83,17 @@ async def test_universities_and_consultants(client: AsyncTestClient[Litestar]) -
         "status"
     ] == "Pending"
 
-    use_company(client, "Anime House")
     consultant = await client.post(
         "/api/crm/consultants", json={"name": unique("Min Aye"), "company": "XYZ Group", "country": "Japan"}
     )
     assert consultant.status_code == 201, consultant.text
-    assert consultant.json()["company"] == "XYZ Group" and consultant.json()["business"] == "Anime House"
+    assert consultant.json()["company"] == "XYZ Group" and consultant.json()["business"] == "PURE Education"
     listed = (await client.get("/api/crm/consultants", params={"status": "Active"})).json()
     assert consultant.json()["id"] in {row["id"] for row in listed["items"]}
 
 
 async def test_pipeline(client: AsyncTestClient[Litestar]) -> None:
     await login(client, ADMIN)
-    use_company(client, "anime-house")
     stages = (await client.get("/api/crm/pipeline")).json()
     assert [s["name"] for s in stages][:4] == ["New", "Contacted", "Qualified", "Won"]
     new, contacted = stages[0], stages[1]
@@ -161,18 +141,9 @@ async def test_pipeline(client: AsyncTestClient[Litestar]) -> None:
     assert (await client.delete(f"/api/crm/deals/{card['id']}")).status_code == 204
     assert (await client.delete(f"/api/crm/pipeline/{added.json()['id']}")).status_code == 204
 
-    # A stage of another company can't receive this company's deal.
-    use_company(client, "GPM")
-    other = (await client.get("/api/crm/pipeline")).json()
-    use_company(client, "Anime House")
-    third = (await client.post(f"/api/crm/pipeline/{new['id']}/deals", json={"name": unique("Cross")})).json()
-    assert (await client.patch(f"/api/crm/deals/{third['id']}", json={"stageId": other[0]["id"]})).status_code == 404
-    await client.delete(f"/api/crm/deals/{third['id']}")
-
 
 async def test_deal_detail_timeline_and_activities(client: AsyncTestClient[Litestar]) -> None:
     await login(client, ADMIN)
-    use_company(client, "GPM")
     stages = (await client.get("/api/crm/pipeline")).json()
     new, contacted = stages[0], stages[1]
     uni = (await client.post("/api/crm/universities", json={"name": unique("KMD College")})).json()
@@ -246,16 +217,9 @@ async def test_deal_detail_timeline_and_activities(client: AsyncTestClient[Lites
     assert len((await client.get(f"/api/crm/deals/{card['id']}/activities")).json()) == 1
     assert (await client.delete(f"/api/crm/deal-activities/{activity.json()['id']}")).status_code == 204
 
-    use_company(client, "Anime House")
-    other_uni = (await client.post("/api/crm/universities", json={"name": unique("MCU")})).json()
-    use_company(client, "GPM")
-    cross = await client.patch(f"/api/crm/deals/{card['id']}", json={"universityId": other_uni["id"]})
-    assert cross.status_code == 400
-
 
 async def test_leads_move_into_the_pipeline(client: AsyncTestClient[Litestar]) -> None:
     await login(client, ADMIN)
-    use_company(client, "PURE Education")
     created = await client.post(
         "/api/crm/leads",
         json={"name": unique("Su Su"), "socialMediaLink": "https://www.instagram.com/susu", "email": "su@example.com"},
@@ -303,10 +267,6 @@ async def test_leads_move_into_the_pipeline(client: AsyncTestClient[Litestar]) -
     assert direct["status"] == "Qualified" and direct["dealId"]
     assert (await client.delete(f"/api/crm/leads/{direct['id']}")).status_code == 204
     assert (await client.get(f"/api/crm/deals/{direct['dealId']}")).status_code == 404
-
-    # Each company has its own leads.
-    use_company(client, "GPM")
-    assert (await client.get(f"/api/crm/leads/{lead['id']}")).status_code == 404
 
 
 async def test_contact_list_is_students(client: AsyncTestClient[Litestar]) -> None:

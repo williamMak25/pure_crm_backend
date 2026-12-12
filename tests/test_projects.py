@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
-from tests.conftest import ADMIN, SALES, use_company
+from tests.conftest import ADMIN, SALES
 from tests.test_auth import login
 from tests.test_crm import unique
 
@@ -142,17 +143,49 @@ async def test_board_sharing_and_access(client: AsyncTestClient[Litestar]) -> No
     assert (await client.patch(f"/api/projects/boards/{board['id']}", json={"visibility": "public"})).status_code == 403
 
 
-async def test_boards_stay_in_their_company(client: AsyncTestClient[Litestar]) -> None:
+async def test_boards_are_listed_per_project(client: AsyncTestClient[Litestar]) -> None:
+    """The Projects dropdown: boards are grouped by project, but people and roles are PURE Education's."""
     await login(client, ADMIN)
-    board = await make_board(client)
+    spaces = {s["name"]: s["id"] for s in (await client.get("/api/projects/spaces")).json()}
+    assert {"PURE Education", "Anime House", "GPM"} <= set(spaces)
+
+    board = await make_board(client)  # no X-Project: the main company
     assert board["business"] == "PURE Education"
-    use_company(client, "GPM")
-    listed = {b["id"] for b in (await client.get("/api/projects/boards", params={"pageSize": 100})).json()["items"]}
-    assert board["id"] not in listed
-    assert (await client.get(f"/api/projects/boards/{board['id']}")).status_code == 404
-    assert (
-        await client.post(f"/api/projects/lists/{board['lists'][0]['id']}/tasks", json={"title": "X"})
-    ).status_code == 404
+    gpm = {"X-Project": spaces["GPM"]}
+    gpm_board = (await client.post("/api/projects/boards", json={"title": "GPM launch"}, headers=gpm)).json()
+    assert gpm_board["business"] == "GPM" and gpm_board["businessId"] == spaces["GPM"]
+
+    def ids(response: Any) -> set[str]:
+        return {b["id"] for b in response.json()["items"]}
+
+    listed_gpm = ids(await client.get("/api/projects/boards", params={"pageSize": 100}, headers=gpm))
+    assert gpm_board["id"] in listed_gpm and board["id"] not in listed_gpm
+    listed_pure = ids(await client.get("/api/projects/boards", params={"pageSize": 100}))
+    assert board["id"] in listed_pure and gpm_board["id"] not in listed_pure
+    assert (await client.get("/api/projects/boards", headers={"X-Project": str(uuid4())})).status_code == 404
+
+    # A PURE Education member can be shared on, and works in, a GPM board without joining GPM.
+    added = await client.post(
+        f"/api/projects/boards/{gpm_board['id']}/members", json={"user": SALES[0], "access": "Member"}
+    )
+    assert added.status_code == 201, added.text
+    await client.post("/api/auth/logout")
+    await login(client, SALES)
+    listed = ids(await client.get("/api/projects/boards", params={"pageSize": 100}, headers=gpm))
+    assert gpm_board["id"] in listed
+    detail = (await client.get(f"/api/projects/boards/{gpm_board['id']}")).json()
+    card = await client.post(f"/api/projects/lists/{detail['lists'][0]['id']}/tasks", json={"title": "Brief"})
+    assert card.status_code == 201
+    # Only a Super Admin adds projects.
+    assert (await client.post("/api/projects/spaces", json={"name": "New Shop"})).status_code == 403
+
+
+async def test_super_admin_adds_a_project(client: AsyncTestClient[Litestar]) -> None:
+    await login(client, ADMIN)
+    created = await client.post("/api/projects/spaces", json={"name": "Summer Camp"})
+    assert created.status_code == 201 and created.json()["name"] == "Summer Camp"
+    assert (await client.post("/api/projects/spaces", json={"name": "summer camp"})).status_code == 400
+    assert "Summer Camp" in {s["name"] for s in (await client.get("/api/projects/spaces")).json()}
 
 
 async def test_rename_and_delete_boards_and_cards(client: AsyncTestClient[Litestar]) -> None:

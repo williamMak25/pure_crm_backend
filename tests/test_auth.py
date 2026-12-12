@@ -75,7 +75,7 @@ async def test_logout_revokes_refresh_token(client: AsyncTestClient[Litestar]) -
 
 async def test_businesses_follow_membership(client: AsyncTestClient[Litestar]) -> None:
     await login(client, ADMIN)
-    assert {b["name"] for b in (await client.get("/api/businesses")).json()} == {
+    assert {b["name"] for b in (await client.get("/api/businesses")).json()} >= {
         "PURE Education",
         "Anime House",
         "GPM",
@@ -85,19 +85,19 @@ async def test_businesses_follow_membership(client: AsyncTestClient[Litestar]) -
     assert [b["name"] for b in (await client.get("/api/businesses")).json()] == ["PURE Education"]
 
 
-async def test_me_follows_the_selected_company(client: AsyncTestClient[Litestar]) -> None:
+async def test_app_always_works_in_the_main_company(client: AsyncTestClient[Litestar]) -> None:
+    """The company switcher is gone: an old X-Company header is ignored, everything is PURE Education."""
     await login(client, ADMIN)
     use_company(client, "GPM")
     me = (await client.get("/api/me")).json()
-    assert me["company"] == "GPM" and me["role"] == "Super Admin"
+    assert me["company"] == "PURE Education" and me["role"] == "Super Admin"
 
     client.cookies.clear()
     await login(client, SALES)
-    use_company(client, "PURE Education")
+    use_company(client, "GPM")
     me = (await client.get("/api/me")).json()
     assert me["company"] == "PURE Education" and me["role"] == "Staff" and "crm" in me["permissions"]
-    use_company(client, "GPM")  # not a member there
-    assert (await client.get("/api/crm/contacts")).status_code == 403
+    assert (await client.get("/api/crm/contacts")).status_code == 200
 
 
 async def test_permission_guard(client: AsyncTestClient[Litestar]) -> None:

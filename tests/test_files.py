@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from app.lib.storage import get_storage
-from tests.conftest import ADMIN, CONSULTANT, SALES, use_company
+from tests.conftest import ADMIN, CONSULTANT, SALES
 from tests.test_auth import login
 from tests.test_crm import unique
 from tests.test_projects import make_board
@@ -59,12 +59,7 @@ async def test_lead_files(client: AsyncTestClient[Litestar]) -> None:
     assert (await client.delete(f"/api/files/{passport['id']}")).status_code == 403
     await client.post("/api/auth/logout")
 
-    # Another company can't reach it.
     await login(client, ADMIN)
-    use_company(client, "GPM")
-    elsewhere = await client.get("/api/files", params={"entityType": "contact", "entityId": lead["id"]})
-    assert elsewhere.status_code == 404
-    use_company(client, "PURE Education")
 
     assert (await client.delete(f"/api/files/{passport['id']}")).status_code == 204
     assert await get_storage().size(passport["key"]) is None

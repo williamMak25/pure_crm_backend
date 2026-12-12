@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from uuid import UUID  # noqa: TC003  (dataclass field)
 
 from advanced_alchemy.extensions.litestar import repository, service
 from advanced_alchemy.extensions.litestar.providers import create_service_provider
@@ -9,9 +9,6 @@ from litestar.exceptions import NotFoundException, PermissionDeniedException
 from sqlalchemy import select
 
 from app.db import models as m
-
-if TYPE_CHECKING:
-    from uuid import UUID
 
 
 class BoardService(service.SQLAlchemyAsyncRepositoryService[m.Board]):
@@ -40,19 +37,24 @@ class BoardAccess:
     member: m.BoardMember | None
     can_edit: bool
     can_manage: bool
+    company_id: UUID
+    """The main company, whose roles and members decide access (the board's project may differ)."""
 
 
-def access_for(user: m.User, board: m.Board, member: m.BoardMember | None) -> BoardAccess | None:
+def access_for(user: m.User, board: m.Board, member: m.BoardMember | None, company_id: UUID) -> BoardAccess | None:
     """None when the board is invisible to the user.
 
+    Boards belong to a project (`board.business_id`), but people and roles all belong to the main company
+    (`company_id`), so membership and permissions are checked there.
+
     - Admins (superusers) can do everything.
-    - Private boards are visible to their members only; workspace/public boards to anyone in the business.
+    - Private boards are visible to their members only; workspace/public boards to anyone in the company.
     - Editing needs the Projects "update" permission and Admin/Member access on the board (or being its creator).
     - Managing (share, member access, visibility, delete) needs Admin access on the board or being its creator.
     """
     if user.is_superuser:
-        return BoardAccess(board, member, can_edit=True, can_manage=True)
-    if member is None and (board.visibility == m.Visibility.PRIVATE or not user.membership(board.business_id)):
+        return BoardAccess(board, member, can_edit=True, can_manage=True, company_id=company_id)
+    if member is None and (board.visibility == m.Visibility.PRIVATE or not user.membership(company_id)):
         return None
     is_creator = board.created_by == user.id
     is_admin = member is not None and member.access == m.BoardAccess.ADMIN
@@ -60,23 +62,22 @@ def access_for(user: m.User, board: m.Board, member: m.BoardMember | None) -> Bo
     return BoardAccess(
         board,
         member,
-        can_edit=can_write and user.has_permission(m.AppModule.PROJECTS, m.PermissionAction.UPDATE, board.business_id),
+        can_edit=can_write and user.has_permission(m.AppModule.PROJECTS, m.PermissionAction.UPDATE, company_id),
         can_manage=is_creator or is_admin,
+        company_id=company_id,
     )
 
 
 async def load_access(boards: BoardService, user: m.User, board_id: UUID, company: m.Business) -> BoardAccess:
-    """Board plus the user's rights on it. Boards of other companies, and invisible ones, look missing."""
+    """Board plus the user's rights on it, in any project. Invisible boards look missing."""
     session = boards.repository.session
     board = await session.get(m.Board, board_id)
-    if board is not None and board.business_id != company.id:
-        board = None
     member = None
     if board is not None:
         member = await session.scalar(
             select(m.BoardMember).where(m.BoardMember.board_id == board.id, m.BoardMember.user_id == user.id)
         )
-    access = access_for(user, board, member) if board is not None else None
+    access = access_for(user, board, member, company.id) if board is not None else None
     if access is None:
         raise NotFoundException(detail="Board not found")
     return access

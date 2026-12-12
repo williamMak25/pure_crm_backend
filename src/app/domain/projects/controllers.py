@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from datetime import UTC, datetime
 from typing import Annotated, Any
 from uuid import UUID
@@ -14,9 +15,9 @@ from litestar.status_codes import HTTP_204_NO_CONTENT
 from sqlalchemy import and_, case, exists, func, or_, select, update
 
 from app.db import models as m
-from app.domain.accounts.guards import requires_permission
+from app.domain.accounts.guards import requires_company_super_admin, requires_permission
 from app.domain.accounts.schemas import UserSummary
-from app.domain.organization.scope import ListQuery, company_members, provide_list_query
+from app.domain.organization.scope import ListQuery, company_members, provide_list_query, provide_project
 from app.domain.projects.schemas import (
     ArchivedTask,
     Board,
@@ -33,6 +34,8 @@ from app.domain.projects.schemas import (
     ListUpdate,
     MemberAdd,
     MemberUpdate,
+    ProjectSpace,
+    ProjectSpaceCreate,
     Task,
     TaskCreate,
     TaskDetail,
@@ -72,7 +75,37 @@ class ProjectController(Controller):
         "boards_service": Provide(provide_board_service),
         "tasks_service": Provide(provide_task_service),
         "list_query": Provide(provide_list_query, sync_to_thread=False),
+        "project": Provide(provide_project),
     }
+
+    # ---------- projects (the dropdown on the Projects page) ----------
+    @get("/spaces", operation_id="ListProjectSpaces", guards=[can_read])
+    async def list_spaces(self, boards_service: NamedDependency[BoardService]) -> list[ProjectSpace]:
+        """Every project, by name. The boards page shows one project at a time."""
+        rows = await boards_service.repository.session.scalars(select(m.Business).order_by(m.Business.name))
+        return [ProjectSpace(id=b.id, name=b.name) for b in rows]
+
+    @post("/spaces", operation_id="CreateProjectSpace", guards=[can_create, requires_company_super_admin])
+    async def create_space(
+        self,
+        boards_service: NamedDependency[BoardService],
+        company: NamedDependency[m.Business],
+        data: JSONBody[ProjectSpaceCreate],
+    ) -> ProjectSpace:
+        """New project in the dropdown (Super Admins)."""
+        session = boards_service.repository.session
+        name = data.name.strip()
+        if await session.scalar(select(m.Business.id).where(func.lower(m.Business.name) == name.lower())):
+            raise ApplicationClientError(f"A project called {name} already exists")
+        base = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "project"
+        slug, n = base, 2
+        while await session.scalar(select(m.Business.id).where(m.Business.slug == slug)):
+            slug, n = f"{base}-{n}", n + 1
+        created = m.Business(company_id=company.company_id, name=name, slug=slug)
+        created.branches = []
+        session.add(created)
+        await session.flush()
+        return ProjectSpace(id=created.id, name=created.name)
 
     # ---------- boards ----------
     @get("/boards", operation_id="ListBoards", guards=[can_read])
@@ -81,9 +114,10 @@ class ProjectController(Controller):
         boards_service: NamedDependency[BoardService],
         current_user: NamedDependency[m.User],
         company: NamedDependency[m.Business],
+        project: NamedDependency[m.Business],
         list_query: NamedDependency[ListQuery],
     ) -> Paginated[Board]:
-        """Boards the user can see, newest first. Filter with `business`, `status` and `search` (title)."""
+        """Boards of the selected project the user can see, newest first. Filter with `status` and `search`."""
         session = boards_service.repository.session
         stats = _stats_subquery()
         total, done = func.coalesce(stats.c.total, 0), func.coalesce(stats.c.done, 0)
@@ -92,8 +126,8 @@ class ProjectController(Controller):
             stats, stats.c.board_id == m.Board.id
         )
 
-        # The selected company's boards: private ones only for their members.
-        filters: list[Any] = [m.Board.business_id == company.id]
+        # The selected project's boards: private ones only for their members.
+        filters: list[Any] = [m.Board.business_id == project.id]
         if not current_user.is_superuser:
             is_member = exists().where(m.BoardMember.board_id == m.Board.id, m.BoardMember.user_id == current_user.id)
             filters.append(or_(is_member, m.Board.visibility != m.Visibility.PRIVATE))
@@ -125,7 +159,7 @@ class ProjectController(Controller):
                 task_count=task_count,
                 due=due,
                 status=m.BoardStatus(row_status),
-                access=access_for(current_user, board, mine.get(board.id)),
+                access=access_for(current_user, board, mine.get(board.id), company.id),
             )
             for board, task_count, due, row_status in found
         ]
@@ -137,11 +171,12 @@ class ProjectController(Controller):
         boards_service: NamedDependency[BoardService],
         current_user: NamedDependency[m.User],
         company: NamedDependency[m.Business],
+        project: NamedDependency[m.Business],
         data: JSONBody[BoardCreate],
     ) -> Board:
-        """New board with the default lists. The creator becomes its admin."""
+        """New board in the selected project, with the default lists. The creator becomes its admin."""
         session = boards_service.repository.session
-        business = company
+        business = project
         board = m.Board(
             business_id=business.id, title=data.title, visibility=data.visibility, created_by=current_user.id
         )
@@ -151,7 +186,7 @@ class ProjectController(Controller):
         session.add(member)
         session.add_all(m.TaskList(board_id=board.id, title=t, position=i) for i, t in enumerate(DEFAULT_LISTS))
         await session.flush()
-        access = access_for(current_user, board, member)
+        access = access_for(current_user, board, member, company.id)
         return _board(board, task_count=0, due=board.due_date, status=m.BoardStatus.PLANNING, access=access)
 
     @get("/boards/{board_id:uuid}", operation_id="GetBoard", guards=[can_read])
@@ -211,8 +246,8 @@ class ProjectController(Controller):
         require(access.can_manage, MANAGE_ONLY)
         session = boards_service.repository.session
         user = await _find_user(session, data.user)
-        if user is None or not user.is_active or not (user.is_superuser or user.membership(access.board.business_id)):
-            raise ApplicationClientError(f"No active user '{data.user}' works in {access.board.business.name}")
+        if user is None or not user.is_active or not (user.is_superuser or user.membership(company.id)):
+            raise ApplicationClientError(f"No active user '{data.user}' works in {company.name}")
         existing = await session.scalar(
             select(m.BoardMember).where(m.BoardMember.board_id == board_id, m.BoardMember.user_id == user.id)
         )
@@ -618,13 +653,13 @@ class ProjectController(Controller):
         search: Annotated[str | None, QueryParameter(max_length=100)] = None,
     ) -> list[UserSummary]:
         """People who could be added in "Share Board": the company's members not yet on the board."""
-        access = await load_access(boards_service, current_user, board_id, company)
+        await load_access(boards_service, current_user, board_id, company)
         session = boards_service.repository.session
         on_board = {mem.user_id for mem in await _members(session, board_id)}
         term = (search or "").strip().lower()
         return [
             UserSummary.from_user(u, company.id)
-            for u in await company_members(session, access.board.business_id)
+            for u in await company_members(session, company.id)
             if u.id not in on_board and (not term or term in u.name.lower() or term in u.email.lower())
         ]
 
@@ -751,7 +786,7 @@ async def _board_detail(boards: BoardService, access: BoardAccess) -> BoardDetai
     return BoardDetail(
         **{f: getattr(summary, f) for f in Board.__struct_fields__},
         lists=[TaskList(id=tl.id, title=tl.title, position=tl.position, tasks=by_list[tl.id]) for tl in lists],
-        members=[_member(mem, board.business_id) for mem in await _members(session, board.id)],
+        members=[_member(mem, access.company_id) for mem in await _members(session, board.id)],
     )
 
 

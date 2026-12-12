@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from tests.conftest import ADMIN, SALES, use_company
+from tests.conftest import ADMIN, SALES
 from tests.test_auth import login
 
 if TYPE_CHECKING:
@@ -35,42 +35,20 @@ async def test_members_are_per_company(client: AsyncTestClient[Litestar]) -> Non
     found = (await client.get("/api/settings/users", params={"search": user["email"]})).json()
     assert found["total"] == 1
 
-    # Same email in another company: joins it with that company's role, keeps the password.
-    use_company(client, "GPM")
-    assert (await client.get("/api/settings/users", params={"search": user["email"]})).json()["total"] == 0
-    joined = await add_user(client, user["email"], role="Manager")
-    assert joined["existingAccount"] and joined["temporaryPassword"] is None
-    assert joined["user"]["role"] == "Manager" and joined["user"]["companies"] == ["GPM", "PURE Education"]
     again = await client.post("/api/settings/users", json={"name": "X", "email": user["email"], "role": "Staff"})
     assert again.status_code == 400
 
-    # Role per company: changing it at GPM leaves PURE Education alone.
     roles = {r["name"]: r for r in (await client.get("/api/settings/roles")).json()}
     assert list(roles) == ["Super Admin", "Admin", "Manager", "Accountant", "HR", "Staff", "Consultant"]
     updated = await client.patch(f"/api/settings/users/{user['id']}", json={"roleId": roles["Accountant"]["id"]})
     assert updated.status_code == 200 and updated.json()["role"] == "Accountant"
-    use_company(client, "PURE Education")
-    assert (await client.get(f"/api/settings/users/{user['id']}")).json()["role"] == "Staff"
-    # A role id from another company is rejected.
-    assert (
-        await client.patch(f"/api/settings/users/{user['id']}", json={"roleId": roles["HR"]["id"]})
-    ).status_code == 400
 
-    # The person signs in and sees their role per company.
+    # The person signs in with their role.
     await client.post("/api/auth/logout")
     await login(client, (user["email"], password))
-    assert (await client.get("/api/me")).json()["role"] == "Staff"
-    use_company(client, "GPM")
     assert (await client.get("/api/me")).json()["role"] == "Accountant"
     await client.post("/api/auth/logout")
-
-    # Remove from one company: the account and the other membership stay.
     await login(client, ADMIN)
-    use_company(client, "GPM")
-    assert (await client.delete(f"/api/settings/users/{user['id']}/membership")).status_code == 204
-    assert (await client.get(f"/api/settings/users/{user['id']}")).status_code == 404
-    use_company(client, "PURE Education")
-    assert (await client.get(f"/api/settings/users/{user['id']}")).json()["companies"] == ["PURE Education"]
 
     me = (await client.get("/api/me")).json()
     assert (await client.patch(f"/api/settings/users/{me['id']}", json={"status": "Inactive"})).status_code == 400
@@ -100,8 +78,6 @@ async def test_company_admin_vs_super_admin(client: AsyncTestClient[Litestar]) -
     assert (await client.patch(f"/api/settings/users/{other['id']}", json={"status": "Inactive"})).status_code == 403
     assert (await client.post(f"/api/settings/users/{other['id']}/reset-password")).status_code == 403
     assert (await client.post("/api/settings/companies", json={"name": "Nope"})).status_code == 403
-    use_company(client, "GPM")
-    assert (await client.get("/api/settings/users")).status_code == 403
 
 
 async def test_roles_and_permissions(client: AsyncTestClient[Litestar]) -> None:
@@ -117,13 +93,6 @@ async def test_roles_and_permissions(client: AsyncTestClient[Litestar]) -> None:
     saved = await client.put(f"/api/settings/roles/{hr['id']}/permissions", json=matrix)
     assert saved.status_code == 200, saved.text
     assert next(r for r in saved.json() if r["module"] == "Setting")["actions"]["read"]
-
-    # Each company has its own matrix: GPM's HR role is unchanged.
-    use_company(client, "GPM")
-    gpm_hr = next(r for r in (await client.get("/api/settings/roles")).json() if r["name"] == "HR")
-    gpm_matrix = (await client.get(f"/api/settings/roles/{gpm_hr['id']}/permissions")).json()
-    assert not next(r for r in gpm_matrix if r["module"] == "Setting")["actions"]["read"]
-    assert (await client.get(f"/api/settings/roles/{hr['id']}/permissions")).status_code == 400
 
     locked = next(r for r in (await client.get("/api/settings/roles")).json() if r["isSystem"])
     assert (await client.put(f"/api/settings/roles/{locked['id']}/permissions", json=matrix)).status_code == 400
@@ -151,37 +120,19 @@ async def test_company_profile_and_lifecycle(client: AsyncTestClient[Litestar]) 
     kept = await client.patch("/api/settings/company", json={"branches": [{"id": branches[0]["id"], "name": "Yangon"}]})
     assert [(b["id"], b["name"]) for b in kept.json()["branches"]] == [(branches[0]["id"], "Yangon")]
 
-    # GPM has its own details and branches.
-    use_company(client, "GPM")
-    gpm = (await client.get("/api/settings/company")).json()
-    assert gpm["name"] == "GPM" and gpm["branches"] == [] and gpm["email"] != "hello@pure.test"
-    assert (await client.patch("/api/settings/company", json={"name": "pure education"})).status_code == 400
+    assert (await client.patch("/api/settings/company", json={"name": "gpm"})).status_code == 400
 
-    # Add a company: it gets roles, a pipeline, and the super admin as a member.
+    # Add and delete a company row (now shown as a project). Deleting is refused while it has records.
     created = await client.post("/api/settings/companies", json={"name": "Test Company"})
     assert created.status_code == 201, created.text
     new = created.json()
     assert new["slug"] == "test-company" and new["members"] >= 1
-    assert "Test Company" in {b["name"] for b in (await client.get("/api/businesses")).json()}
-    use_company(client, "test-company")
-    assert [s["name"] for s in (await client.get("/api/crm/pipeline")).json()] == [
-        "New",
-        "Contacted",
-        "Qualified",
-        "Won",
-    ]
-    assert len((await client.get("/api/settings/roles")).json()) == 7
-    renamed = await client.patch("/api/settings/company", json={"name": "Test Company Renamed"})
-    assert renamed.json()["name"] == "Test Company Renamed"
-
-    # Deleting is refused while it has records.
-    contact = (await client.post("/api/crm/contacts", json={"name": "Someone"})).json()
+    assert "Test Company" in {b["name"] for b in (await client.get("/api/projects/spaces")).json()}
+    board = await client.post("/api/projects/boards", json={"title": "Kept"}, headers={"X-Project": new["id"]})
     blocked = await client.delete(f"/api/settings/companies/{new['id']}")
-    assert blocked.status_code == 409 and "still has 1 contact" in blocked.json()["message"]
-    await client.delete(f"/api/crm/contacts/{contact['id']}")
+    assert blocked.status_code == 409 and "board" in blocked.json()["message"]
+    await client.delete(f"/api/projects/boards/{board.json()['id']}")
     assert (await client.delete(f"/api/settings/companies/{new['id']}")).status_code == 204
-    use_company(client, "PURE Education")
-    assert "Test Company Renamed" not in {b["name"] for b in (await client.get("/api/businesses")).json()}
 
 
 async def test_security_and_own_password(client: AsyncTestClient[Litestar]) -> None:
@@ -191,15 +142,13 @@ async def test_security_and_own_password(client: AsyncTestClient[Litestar]) -> N
         json={"twoFactor": True, "loginAlerts": False, "sessionTimeout": "1 hour", "passwordExpiry": "90 days"},
     )
     assert updated.json()["sessionTimeout"] == "1 hour"
-    use_company(client, "GPM")
-    assert (await client.get("/api/settings/security")).json()["sessionTimeout"] == "30 minutes"
+    assert (await client.get("/api/settings/security")).json()["sessionTimeout"] == "1 hour"
     invalid = await client.put(
         "/api/settings/security",
         json={"twoFactor": True, "loginAlerts": False, "sessionTimeout": "2 days", "passwordExpiry": "Never"},
     )
     assert invalid.status_code == 400
 
-    use_company(client, "PURE Education")
     created = await add_user(client)
     email, password = created["user"]["email"], created["temporaryPassword"]
     await client.post("/api/auth/logout")

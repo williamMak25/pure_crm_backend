@@ -112,6 +112,8 @@ class AppSettings:
     """Use secure cookies (set to True in production with HTTPS)."""
     COOKIE_DOMAIN: str | None = field(default_factory=get_env("COOKIE_DOMAIN", None))
     """Optional cookie domain, e.g. `.example.com` when API and app are on sibling subdomains."""
+    MAIN_COMPANY: str = field(default_factory=get_env("MAIN_COMPANY", "pure-education"))
+    """Slug of the one company the whole app works in. The other `business` rows are projects."""
 
     def get_cors_config(self) -> CORSConfig:
         return CORSConfig(

@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
-from tests.conftest import ADMIN, CONSULTANT, MANAGER, SALES, use_company
+from tests.conftest import ADMIN, CONSULTANT, MANAGER, SALES
 from tests.test_auth import login
 from tests.test_crm import unique
 
@@ -83,7 +83,6 @@ async def test_only_super_admin_manages_stages(client: AsyncTestClient[Litestar]
     await client.post("/api/auth/logout")
 
     await login(client, ADMIN)
-    use_company(client, "GPM")
     lost = (await client.post("/api/crm/pipeline", json={"name": "Lost"})).json()
     assert (await client.post("/api/crm/pipeline", json={"name": " lost "})).status_code == 409  # no duplicates
     card = (await client.post(f"/api/crm/pipeline/{lost['id']}/deals", json={"name": unique("Kept")})).json()
@@ -160,19 +159,11 @@ async def test_change_history(client: AsyncTestClient[Litestar]) -> None:
     await client.delete(f"/api/crm/deals/{card['id']}")
 
 
-async def test_consultant_must_be_a_company_member(client: AsyncTestClient[Litestar]) -> None:
+async def test_consultant_must_be_a_user(client: AsyncTestClient[Litestar]) -> None:
     await login(client, ADMIN)
-    use_company(client, "GPM")
     stages = (await client.get("/api/crm/pipeline")).json()
-    use_company(client, "PURE Education")
-    outsider = next(p for p in (await client.get("/api/crm/people")).json() if p["name"] == "Test Consultant")
     old_record = (await client.post("/api/crm/consultants", json={"name": unique("Partner")})).json()
 
-    use_company(client, "GPM")
-    refused = await client.post(
-        f"/api/crm/pipeline/{stages[0]['id']}/deals", json={"name": "X", "consultantId": outsider["id"]}
-    )
-    assert refused.status_code == 400  # Test Consultant is not a member of GPM
     card = (await client.post(f"/api/crm/pipeline/{stages[0]['id']}/deals", json={"name": unique("Y")})).json()
     not_a_user = await client.patch(f"/api/crm/deals/{card['id']}", json={"consultantId": old_record["id"]})
     assert not_a_user.status_code == 400  # a Consultants tab record's id is not a user id
@@ -213,7 +204,6 @@ async def test_lead_owner_is_the_cards_consultant(client: AsyncTestClient[Litest
 
 async def test_follow_ups_are_a_view_of_the_pipeline(client: AsyncTestClient[Litestar]) -> None:
     await login(client, ADMIN)
-    use_company(client, "Anime House")
     stages = (await client.get("/api/crm/pipeline")).json()
     day = today().date()
     dates = {
@@ -281,9 +271,6 @@ async def test_navbar_search(client: AsyncTestClient[Litestar]) -> None:
     assert (await client.get("/api/crm/search", params={"q": "x"})).json()["hits"] == []
     assert (await client.get("/api/crm/search", params={"q": "no-such-thing-anywhere"})).json()["hits"] == []
 
-    use_company(client, "GPM")  # other companies don't see them
-    assert (await client.get("/api/crm/search", params={"q": tag})).json()["hits"] == []
-
 
 async def test_lead_form_fields_follow_the_card(client: AsyncTestClient[Litestar]) -> None:
     await login(client, ADMIN)
@@ -292,9 +279,6 @@ async def test_lead_form_fields_follow_the_card(client: AsyncTestClient[Litestar
         (await client.post("/api/crm/universities", json={"name": unique(f"Uni {n}"), "country": "UK"})).json()
         for n in range(4)
     ]
-    use_company(client, "GPM")
-    elsewhere = (await client.post("/api/crm/universities", json={"name": unique("GPM Uni"), "country": "UK"})).json()
-    use_company(client, "PURE Education")
 
     lead = await client.post(
         "/api/crm/leads",
@@ -312,8 +296,6 @@ async def test_lead_form_fields_follow_the_card(client: AsyncTestClient[Litestar
     assert body["firstUniversity"]["id"] == unis[0]["id"] and body["thirdUniversity"] is None
     twice = await client.patch(f"/api/crm/leads/{body['id']}", json={"thirdUniversityId": unis[0]["id"]})
     assert twice.status_code == 400 and "different university" in twice.text
-    other = await client.patch(f"/api/crm/leads/{body['id']}", json={"thirdUniversityId": elsewhere["id"]})
-    assert other.status_code == 400
 
     # Convert to opportunity: the card gets the lead's sales person, tags and priorities.
     moved = (await client.patch(f"/api/crm/leads/{body['id']}", json={"status": "Qualified"})).json()

@@ -11,7 +11,6 @@ call `_viewer` for that instead of using a permission guard.
 from __future__ import annotations
 
 import calendar
-import re
 import secrets
 from collections import defaultdict
 from datetime import UTC, date, datetime, time, timedelta
@@ -27,7 +26,7 @@ from sqlalchemy import extract, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import models as m
-from app.domain.accounts.guards import requires_permission
+from app.domain.accounts.guards import is_company_super_admin, requires_permission
 from app.domain.accounts.members import company_role, has_placeholder_email
 from app.domain.crm.filters import company_today
 from app.domain.hr.schemas import (
@@ -40,6 +39,7 @@ from app.domain.hr.schemas import (
     EmployeeAccount,
     EmployeeCreate,
     EmployeeLogin,
+    EmployeeLoginCreate,
     EmployeeUpdate,
     HrViewer,
     LeaveBalance,
@@ -73,7 +73,6 @@ can_approve = requires_permission(m.AppModule.HR, m.PermissionAction.APPROVE)
 """Decide leave, change salaries and mark payroll paid."""
 
 list_query_dependency = Provide(provide_list_query, sync_to_thread=False)
-EMPLOYEE_NO = re.compile(r"^EMP-(\d+)$")
 STARTING_SALARY = "Starting salary"
 LOGIN_ROLE = "Staff"
 """Role of a login created from HR; admins can change it in Settings → Users."""
@@ -183,10 +182,38 @@ def _days(start: date, end: date) -> int:
     return (end - start).days + 1
 
 
+EMPLOYEE_PREFIX = "PEM"
+"""Start of an auto-made Employee ID ("PURE Education eMployee"), then a dash and 4 random digits."""
+
+
 async def _next_employee_no(session: AsyncSession, company: m.Business) -> str:
-    numbers = await session.scalars(select(m.Employee.employee_no).where(m.Employee.business_id == company.id))
-    highest = max((int(match[1]) for no in numbers if (match := EMPLOYEE_NO.match(no))), default=0)
-    return f"EMP-{highest + 1:03d}"
+    """A random, unused prefix plus 4 digits (e.g. PEM-4821) for a new employee whose ID is left blank."""
+    taken = {
+        no.upper()
+        for no in await session.scalars(select(m.Employee.employee_no).where(m.Employee.business_id == company.id))
+    }
+    free = [n for n in range(1000, 10000) if f"{EMPLOYEE_PREFIX}-{n}" not in taken]
+    if not free:
+        raise ApplicationClientError("Every 4-digit Employee ID is in use. Enter an Employee ID yourself.")
+    return f"{EMPLOYEE_PREFIX}-{secrets.choice(free)}"
+
+
+async def _login_role(session: AsyncSession, user: m.User, company: m.Business, role_id: UUID | None) -> m.Role:
+    """Role of a login made from HR: Staff unless another is picked. Another role is User Management work."""
+    if role_id is None:
+        return await company_role(session, company.id, LOGIN_ROLE)
+    role = await session.scalar(select(m.Role).where(m.Role.id == role_id, m.Role.business_id == company.id))
+    if role is None:
+        raise ApplicationClientError(f"{company.name} has no such role")
+    if role.name.lower() != LOGIN_ROLE.lower() and not (
+        user.is_superuser or user.has_permission(m.AppModule.SETTINGS, m.PermissionAction.CREATE, company.id)
+    ):
+        raise PermissionDeniedException(
+            detail=f"Your role can only give the {LOGIN_ROLE} role (needs Setting · Create)"
+        )
+    if role.is_system and not is_company_super_admin(user, company.id):
+        raise PermissionDeniedException(detail="Only a Super Admin can give the Super Admin role")
+    return role
 
 
 async def _check_employee_no(session: AsyncSession, company: m.Business, number: str, own: UUID | None = None) -> None:
@@ -388,14 +415,16 @@ class EmployeeController(Controller):
         current_user: NamedDependency[m.User],
         company: NamedDependency[m.Business],
         employee_id: FromPath[UUID],
+        data: JSONBody[EmployeeLoginCreate | None] = None,
     ) -> EmployeeLogin:
         """Give an employee a sign-in account from their name, email and phone, and link it ("Login Account").
 
-        The account joins this company with the Staff role (an admin can change it in Settings → Users) and a
+        The account joins this company with the picked role (Staff if none; an admin can change it later) and a
         temporary password, shown once. If an account with that email exists, it is linked instead (and joins
-        this company as Staff if it wasn't a member), keeping its password.
+        this company with that role if it wasn't a member), keeping its password.
         """
         employee = await _employee(db_session, company, employee_id)
+        role = await _login_role(db_session, current_user, company, data.role_id if data else None)
         if employee.user_id:
             raise ApplicationConflictError(f"{employee.name} already has a login account")
         if not employee.email:
@@ -409,10 +438,8 @@ class EmployeeController(Controller):
             if taken:
                 raise ApplicationConflictError(f"{user.email} is already the account of {taken}")
             if not (user.is_superuser or user.membership(company.id)):
-                role = await company_role(db_session, company.id, LOGIN_ROLE)
                 db_session.add(m.Membership(user_id=user.id, business_id=company.id, role_id=role.id))
         else:
-            role = await company_role(db_session, company.id, LOGIN_ROLE)
             password = secrets.token_urlsafe(9)
             user = m.User(
                 email=employee.email,
