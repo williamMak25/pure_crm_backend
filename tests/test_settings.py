@@ -74,7 +74,7 @@ async def test_company_admin_vs_super_admin(client: AsyncTestClient[Litestar]) -
     await client.post("/api/auth/logout")
 
     await login(client, (user["email"], password))  # Admin of PURE Education only
-    assert (await client.get("/api/settings/users")).status_code == 200
+    assert (await client.get("/api/settings/users")).status_code == 403  # User Management is Super Admin only
     assert (await client.patch(f"/api/settings/users/{other['id']}", json={"status": "Inactive"})).status_code == 403
     assert (await client.post(f"/api/settings/users/{other['id']}/reset-password")).status_code == 403
     assert (await client.post("/api/settings/companies", json={"name": "Nope"})).status_code == 403

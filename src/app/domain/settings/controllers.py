@@ -21,7 +21,7 @@ from sqlalchemy import func, or_, select
 
 from app.db import models as m
 from app.domain.accounts.deps import provide_refresh_token_service, provide_roles_service, provide_users_service
-from app.domain.accounts.guards import requires_permission, requires_superuser
+from app.domain.accounts.guards import requires_company_super_admin, requires_permission, requires_superuser
 from app.domain.accounts.services import RefreshTokenService, RoleService, UserService
 from app.domain.organization.scope import ListQuery, provide_list_query
 from app.domain.organization.setup import setup_company
@@ -46,6 +46,8 @@ from app.lib.schema import Paginated
 can_read = requires_permission(m.AppModule.SETTINGS, m.PermissionAction.READ)
 can_create = requires_permission(m.AppModule.SETTINGS, m.PermissionAction.CREATE)
 can_update = requires_permission(m.AppModule.SETTINGS, m.PermissionAction.UPDATE)
+only_super_admin = requires_company_super_admin
+"""User Management and Roles & Permissions are for the company's Super Admin only."""
 
 ROLE_ORDER = ("Super Admin", "Admin", "Manager", "Accountant", "HR", "Staff", "Consultant")
 """Order of the role list in Figma "Roles & Permissions"."""
@@ -65,7 +67,7 @@ class SettingsController(Controller):
     }
 
     # ---------- members ----------
-    @get("/users", operation_id="ListUsers", guards=[can_read])
+    @get("/users", operation_id="ListUsers", guards=[only_super_admin])
     async def list_users(
         self,
         users_service: NamedDependency[UserService],
@@ -95,7 +97,7 @@ class SettingsController(Controller):
             page_size=list_query.page_size,
         )
 
-    @post("/users", operation_id="AddUser", guards=[can_create])
+    @post("/users", operation_id="AddUser", guards=[only_super_admin])
     async def add_user(
         self,
         users_service: NamedDependency[UserService],
@@ -130,13 +132,13 @@ class SettingsController(Controller):
         user = await _reload(users_service, user.id)
         return UserWithPassword(user=AppUserDetail.build(user, company), temporary_password=password)
 
-    @get("/users/{user_id:uuid}", operation_id="GetUser", guards=[can_read])
+    @get("/users/{user_id:uuid}", operation_id="GetUser", guards=[only_super_admin])
     async def get_user(
         self, users_service: NamedDependency[UserService], company: NamedDependency[m.Business], user_id: FromPath[UUID]
     ) -> AppUserDetail:
         return AppUserDetail.build(await _member(users_service, company, user_id), company)
 
-    @patch("/users/{user_id:uuid}", operation_id="UpdateUser", guards=[can_update])
+    @patch("/users/{user_id:uuid}", operation_id="UpdateUser", guards=[only_super_admin])
     async def update_user(
         self,
         users_service: NamedDependency[UserService],
@@ -167,7 +169,7 @@ class SettingsController(Controller):
             await refresh_token_service.revoke_user_tokens(user.id)
         return AppUserDetail.build(user, company)
 
-    @delete("/users/{user_id:uuid}/membership", operation_id="RemoveFromCompany", guards=[can_update])
+    @delete("/users/{user_id:uuid}/membership", operation_id="RemoveFromCompany", guards=[only_super_admin])
     async def remove_from_company(
         self,
         users_service: NamedDependency[UserService],
@@ -184,6 +186,32 @@ class SettingsController(Controller):
         if user.default_business_id == company.id:
             user.default_business_id = None
         await users_service.update(user)
+
+    @delete("/users/{user_id:uuid}", operation_id="DeleteUser", guards=[only_super_admin])
+    async def delete_user(
+        self,
+        users_service: NamedDependency[UserService],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        user_id: FromPath[UUID],
+    ) -> None:
+        """Delete a user's account (Super Admin). Their records stay, without them (e.g. "Former user").
+
+        Someone who also belongs to another company is only removed from this one, so the other company keeps them.
+        """
+        user = await _member(users_service, company, user_id)
+        _check_can_edit(current_user, user)
+        if user.id == current_user.id:
+            raise ApplicationClientError("You can't delete your own account")
+        if user.is_superuser:
+            raise ApplicationClientError("Super admin accounts can't be deleted here")
+        if any(ms.business_id != company.id for ms in user.memberships):
+            user.memberships = [ms for ms in user.memberships if ms.business_id != company.id]
+            if user.default_business_id == company.id:
+                user.default_business_id = None
+            await users_service.update(user)
+            return
+        await users_service.delete(user.id)
 
     @post("/users/{user_id:uuid}/reset-password", operation_id="ResetUserPassword", guards=[requires_superuser])
     async def reset_password(
@@ -203,7 +231,7 @@ class SettingsController(Controller):
         return UserWithPassword(user=AppUserDetail.build(user, company), temporary_password=password)
 
     # ---------- roles ----------
-    @get("/roles", operation_id="ListRoles", guards=[can_read])
+    @get("/roles", operation_id="ListRoles", guards=[only_super_admin])
     async def list_roles(
         self, roles_service: NamedDependency[RoleService], company: NamedDependency[m.Business]
     ) -> list[Role]:
@@ -230,13 +258,13 @@ class SettingsController(Controller):
             for r in roles
         ]
 
-    @get("/roles/{role_id:uuid}/permissions", operation_id="GetRolePermissions", guards=[can_read])
+    @get("/roles/{role_id:uuid}/permissions", operation_id="GetRolePermissions", guards=[only_super_admin])
     async def get_permissions(
         self, roles_service: NamedDependency[RoleService], company: NamedDependency[m.Business], role_id: FromPath[UUID]
     ) -> list[ModulePermission]:
         return ModulePermission.matrix(await _role(roles_service, company, str(role_id)))
 
-    @put("/roles/{role_id:uuid}/permissions", operation_id="SaveRolePermissions", guards=[can_update])
+    @put("/roles/{role_id:uuid}/permissions", operation_id="SaveRolePermissions", guards=[only_super_admin])
     async def save_permissions(
         self,
         roles_service: NamedDependency[RoleService],

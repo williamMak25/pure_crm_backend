@@ -205,6 +205,13 @@ class SecuritySettings(CamelizedBaseStruct):
     password_expiry: str
 
 
+class ProfileUpdate(CamelizedBaseStruct, omit_defaults=True):
+    """ "My Profile": your own name and phone numbers."""
+
+    name: Name | msgspec.UnsetType = msgspec.UNSET
+    phones: Annotated[list[Phone], msgspec.Meta(max_length=5)] | msgspec.UnsetType = msgspec.UNSET
+
+
 class PasswordChange(CamelizedBaseStruct):
     current_password: str
     new_password: Annotated[str, msgspec.Meta(min_length=8, max_length=128)]

@@ -182,11 +182,14 @@ async def test_monthly_payroll_run(client: AsyncTestClient[Litestar]) -> None:
     assert paid.status_code == 200, paid.text
     assert paid.json()[0]["status"] == "Paid" and paid.json()[0]["paymentMethod"] == "KBZ Pay"
     assert (await client.patch(f"/api/hr/payroll/{line['id']}", json={"bonus": 1})).status_code == 400
-    assert (await client.delete(f"/api/hr/payroll/{line['id']}")).status_code == 400
+    summary_before = (await client.get("/api/hr/payroll/summary", params={"month": "2026-01"})).json()
 
-    summary = (await client.get("/api/hr/payroll/summary", params={"month": "2026-01"})).json()
-    assert summary["paid"] >= 3350 and summary["paidCount"] >= 1
+    assert summary_before["paid"] >= 3350 and summary_before["paidCount"] >= 1
     assert (await client.delete(f"/api/hr/employees/{employee['id']}")).status_code == 409
+    # A paid line can be deleted too.
+    assert (await client.delete(f"/api/hr/payroll/{line['id']}")).status_code == 204
+    after = (await client.get("/api/hr/payroll/summary", params={"month": "2026-01"})).json()
+    assert after["paidCount"] == summary_before["paidCount"] - 1
 
 
 async def test_excel_exports(client: AsyncTestClient[Litestar]) -> None:

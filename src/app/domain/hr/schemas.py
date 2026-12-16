@@ -178,6 +178,8 @@ class Attendance(CamelizedBaseStruct):
     hours: float | None
     status: m.AttendanceStatus
     notes: str | None
+    source: str
+    """HR (entered), Self (checked in), Auto (Absent: no check-in that day) or Leave (approved leave)."""
 
     @classmethod
     def from_model(cls, a: m.Attendance) -> Attendance:
@@ -197,6 +199,7 @@ class Attendance(CamelizedBaseStruct):
             hours=hours,
             status=a.status,
             notes=a.notes,
+            source=a.source,
         )
 
 
@@ -223,6 +226,43 @@ class AttendanceMark(CamelizedBaseStruct):
     check_in: Clock | None = None
     check_out: Clock | None = None
     notes: Notes | None = None
+
+
+class AttendanceSettingsData(CamelizedBaseStruct):
+    """Working hours for self check-in: Late after start + grace; Absent for working days with no check-in."""
+
+    work_start: Clock
+    grace_minutes: Annotated[int, msgspec.Meta(ge=0, le=240)]
+    work_days: Annotated[list[Annotated[int, msgspec.Meta(ge=1, le=7)]], msgspec.Meta(min_length=1, max_length=7)]
+    """ISO weekdays: 1 = Monday … 7 = Sunday."""
+    self_check_in: bool
+    auto_absent: bool
+
+    @classmethod
+    def from_model(cls, x: m.AttendanceSettings) -> AttendanceSettingsData:
+        return cls(
+            work_start=x.work_start.strftime("%H:%M"),
+            grace_minutes=x.grace_minutes,
+            work_days=sorted(x.work_days),
+            self_check_in=x.self_check_in,
+            auto_absent=x.auto_absent,
+        )
+
+
+class MyAttendanceToday(CamelizedBaseStruct):
+    """The signed-in employee's Check In / Check Out card."""
+
+    date: dt.date
+    now: str
+    """Company time, "09:04"."""
+    employee: Employee | None
+    """None when the account isn't any employee's Login Account."""
+    attendance: Attendance | None
+    on_leave: str | None
+    work_day: bool
+    late_after: str
+    """Checking in after this time is Late ("09:10")."""
+    settings: AttendanceSettingsData
 
 
 class AttendanceSheet(CamelizedBaseStruct):
@@ -310,13 +350,14 @@ HalfDays = Annotated[float, msgspec.Meta(gt=0, le=366, multiple_of=0.5)]
 
 
 class LeaveRequestCreate(CamelizedBaseStruct):
-    employee_id: UUID
     leave_type_id: UUID
     start_date: dt.date
     end_date: dt.date
     days: HalfDays | None = None
     """Blank = every day from start to end. 0.5 for a half day."""
     reason: Notes | None = None
+    employee_id: UUID | None = None
+    """Who takes the leave (HR). Blank = yourself: employees request their own leave."""
 
 
 class LeaveRequestUpdate(CamelizedBaseStruct, omit_defaults=True):

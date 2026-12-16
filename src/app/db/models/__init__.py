@@ -48,6 +48,7 @@ from app.db.models._files import StoredFile
 from app.db.models._finance import FinanceAccount, FinanceCategory, FinanceTransaction, IncomeExpense
 from app.db.models._hr import (
     Attendance,
+    AttendanceSettings,
     Employee,
     KpiTarget,
     LeaveRequest,
@@ -120,6 +121,7 @@ __all__ = (
     "PayrollStatus",
     "SalaryChange",
     "KpiTarget",
+    "AttendanceSettings",
     "PerformanceReview",
     "PermissionAction",
     "PipelineStage",

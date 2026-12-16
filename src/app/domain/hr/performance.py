@@ -34,7 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import models as m
 from app.domain.crm.filters import company_today
-from app.domain.hr.controllers import _employee, _month, _viewer, can_approve
+from app.domain.hr.controllers import _employee, _month, _viewer, can_approve, mark_absences
 from app.domain.hr.schemas import (
     EmployeeRef,
     KpiCopy,
@@ -494,6 +494,7 @@ async def scorecards(
     session: AsyncSession, company: m.Business, employees: list[m.Employee], month: str
 ) -> dict[UUID, list[KpiLine]]:
     """Each employee's KPI lines for the month, with actuals counted now."""
+    await mark_absences(session, company)
     p = _period(company, month)
     targets = list(
         await session.scalars(

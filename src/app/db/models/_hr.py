@@ -21,7 +21,7 @@ from sqlalchemy import (
     Time,
     UniqueConstraint,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.models._base import BusinessScopedMixin, Money
@@ -84,6 +84,9 @@ class Attendance(UUIDv7AuditBase):
         server_default=AttendanceStatus.PRESENT.value,
     )
     notes: Mapped[str | None] = mapped_column(Text, default=None)
+    source: Mapped[str] = mapped_column(String(10), default="HR", server_default="HR")
+    """Who made the row: HR (entered), Self (the employee checked in), Auto (Absent: no check-in that day),
+    Leave (approved leave)."""
 
     employee: Mapped[Employee] = relationship(lazy="joined", innerjoin=True)
 
@@ -235,3 +238,25 @@ class PerformanceReview(BusinessScopedMixin, UUIDv7AuditBase):
 
     employee: Mapped[Employee] = relationship(lazy="joined", innerjoin=True)
     reviewer: Mapped[User | None] = relationship(lazy="joined")
+
+
+class AttendanceSettings(BusinessScopedMixin, UUIDv7AuditBase):
+    """The company's working hours for self check-in: Late after start + grace, and Absent for working days
+    with no check-in (from `auto_absent_since`)."""
+
+    __tablename__ = "attendance_settings"
+    __table_args__ = (
+        UniqueConstraint("business_id", name="uq_attendance_settings_business"),
+        CheckConstraint("grace_minutes BETWEEN 0 AND 240", name="grace_range"),
+    )
+
+    work_start: Mapped[time] = mapped_column(Time, default=time(9, 0), server_default="09:00")
+    grace_minutes: Mapped[int] = mapped_column(Integer, default=10, server_default="10")
+    work_days: Mapped[list[int]] = mapped_column(
+        ARRAY(Integer), default=lambda: [1, 2, 3, 4, 5], server_default="{1,2,3,4,5}"
+    )
+    """ISO weekdays (1 = Monday … 7 = Sunday)."""
+    self_check_in: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    auto_absent: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    auto_absent_since: Mapped[date | None] = mapped_column(Date, default=None)
+    """First day that can be marked Absent automatically (set when the settings are first used)."""

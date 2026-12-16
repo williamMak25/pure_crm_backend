@@ -6,7 +6,8 @@ from collections import defaultdict
 from typing import Any
 from uuid import uuid4
 
-from litestar import Controller, Request, Response, get, post
+import msgspec
+from litestar import Controller, Request, Response, get, patch, post
 from litestar.di import NamedDependency, Provide
 from litestar.exceptions import NotAuthorizedException, PermissionDeniedException
 from litestar.params import JSONBody
@@ -26,7 +27,7 @@ from app.domain.accounts.guards import (
 from app.domain.accounts.schemas import CurrentUser, LoginRequest
 from app.domain.accounts.services import RefreshTokenService, UserService
 from app.domain.organization.scope import COMPANY_HEADER, find_company, member_company
-from app.domain.settings.schemas import PasswordChange
+from app.domain.settings.schemas import PasswordChange, ProfileUpdate
 from app.lib import crypt
 from app.lib.exceptions import ApplicationClientError
 from app.lib.schema import Message
@@ -167,6 +168,30 @@ class MeController(Controller):
         except PermissionDeniedException:
             company = None  # not a member anywhere yet: still let the app load and show why
         return to_current_user(request.user, company)
+
+    @patch(
+        operation_id="UpdateMyProfile",
+        dependencies={"users_service": Provide(provide_users_service)},
+    )
+    async def update_profile(
+        self,
+        request: Request[m.User, Token, Any],
+        users_service: NamedDependency[UserService],
+        db_session: NamedDependency[AsyncSession],
+        data: JSONBody[ProfileUpdate],
+    ) -> CurrentUser:
+        """ "My Profile": change your own name and phone numbers. Email and role are set by the Super Admin."""
+        user = await users_service.get(request.user.id)
+        if data.name is not msgspec.UNSET:
+            user.name = data.name.strip()
+        if data.phones is not msgspec.UNSET:
+            user.phones = [p.strip() for p in data.phones if p.strip()]
+        await users_service.update(user)
+        try:
+            company = await find_company(db_session, request.user, request.headers.get(COMPANY_HEADER))
+        except PermissionDeniedException:
+            company = None
+        return to_current_user(user, company)
 
     @post(
         "/password",

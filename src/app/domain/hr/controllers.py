@@ -16,13 +16,14 @@ from collections import defaultdict
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
-from litestar import Controller, Response, delete, get, patch, post
+from litestar import Controller, Response, delete, get, patch, post, put
 from litestar.di import NamedDependency, Provide
 from litestar.exceptions import NotFoundException, PermissionDeniedException
 from litestar.params import FromPath, FromQuery, JSONBody
 from sqlalchemy import extract, func, or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import models as m
@@ -32,6 +33,7 @@ from app.domain.crm.filters import company_today
 from app.domain.hr.schemas import (
     Attendance,
     AttendanceCreate,
+    AttendanceSettingsData,
     AttendanceSheet,
     AttendanceSheetRow,
     AttendanceUpdate,
@@ -50,6 +52,7 @@ from app.domain.hr.schemas import (
     LeaveTypeCreate,
     LeaveTypeUpdate,
     Month,
+    MyAttendanceToday,
     PayrollPay,
     PayrollRecord,
     PayrollRun,
@@ -571,6 +574,112 @@ class SalaryHistoryController(Controller):
 
 
 # ---------- Attendance ----------
+AUTO_ABSENT_DAYS = 62
+"""How far back automatic Absent looks (the window stays small; older gaps are HR's to fill)."""
+
+
+async def attendance_settings(session: AsyncSession, company: m.Business) -> m.AttendanceSettings:
+    """The company's working hours, created with the defaults (09:00, 10 minutes' grace, Mon-Fri) on first use.
+    Automatic Absent starts from that day, so nothing is marked for the past."""
+    row = await session.scalar(select(m.AttendanceSettings).where(m.AttendanceSettings.business_id == company.id))
+    if row is None:
+        row = m.AttendanceSettings(business_id=company.id, auto_absent_since=company_today(company)[0])
+        row.business = company
+        session.add(row)
+        await session.flush()
+    return row
+
+
+async def mark_absences(session: AsyncSession, company: m.Business) -> int:
+    """Mark Absent every past working day on which an active employee with a Login Account has no attendance and
+    no approved leave. Runs before attendance is read (lists, payroll, KPIs), so nothing needs to be scheduled."""
+    settings = await attendance_settings(session, company)
+    if not settings.auto_absent or settings.auto_absent_since is None:
+        return 0
+    today = company_today(company)[0]
+    first = max(settings.auto_absent_since, today - timedelta(days=AUTO_ABSENT_DAYS))
+    last = today - timedelta(days=1)
+    if first > last:
+        return 0
+    employees = list(
+        (
+            await session.scalars(
+                select(m.Employee).where(
+                    m.Employee.business_id == company.id,
+                    m.Employee.status == m.EmployeeStatus.ACTIVE,
+                    m.Employee.user_id.is_not(None),
+                    or_(m.Employee.join_date.is_(None), m.Employee.join_date <= last),
+                )
+            )
+        ).unique()
+    )
+    if not employees:
+        return 0
+    ids = [e.id for e in employees]
+    taken = set(
+        (
+            await session.execute(
+                select(m.Attendance.employee_id, m.Attendance.work_date).where(
+                    m.Attendance.employee_id.in_(ids), m.Attendance.work_date.between(first, last)
+                )
+            )
+        )
+        .tuples()
+        .all()
+    )
+    for start, end, employee_id in (
+        await session.execute(
+            select(m.LeaveRequest.start_date, m.LeaveRequest.end_date, m.LeaveRequest.employee_id).where(
+                m.LeaveRequest.employee_id.in_(ids),
+                m.LeaveRequest.status == m.ApprovalStatus.APPROVED,
+                m.LeaveRequest.start_date <= last,
+                m.LeaveRequest.end_date >= first,
+            )
+        )
+    ).tuples():
+        taken.update((employee_id, start + timedelta(days=i)) for i in range(_days(start, end)))
+    now = datetime.now(UTC)
+    rows = [
+        {
+            "id": uuid4(),
+            "employee_id": e.id,
+            "work_date": day,
+            "status": m.AttendanceStatus.ABSENT,
+            "source": "Auto",
+            "notes": "No check-in",
+            "created_at": now,
+            "updated_at": now,
+        }
+        for day in (first + timedelta(days=i) for i in range(_days(first, last)))
+        if day.isoweekday() in settings.work_days
+        for e in employees
+        if (e.join_date is None or e.join_date <= day) and (e.id, day) not in taken
+    ]
+    if rows:
+        # Two requests at once may both try: the unique (employee, day) rule keeps one row.
+        await session.execute(
+            pg_insert(m.Attendance).values(rows).on_conflict_do_nothing(constraint="uq_attendance_employee_date")
+        )
+    return len(rows)
+
+
+async def _own_employee(session: AsyncSession, user: m.User, company: m.Business) -> m.Employee | None:
+    return await session.scalar(
+        select(m.Employee).where(m.Employee.business_id == company.id, m.Employee.user_id == user.id)
+    )
+
+
+def _now(company: m.Business) -> tuple[date, time]:
+    today, zone = company_today(company)
+    now = datetime.now(zone)
+    return today, time(now.hour, now.minute)
+
+
+def _late_after(settings: m.AttendanceSettings) -> time:
+    start = datetime.combine(date.min, settings.work_start) + timedelta(minutes=settings.grace_minutes)
+    return start.time()
+
+
 class AttendanceController(Controller):
     path = "/hr/attendance"
     tags = ["HR"]
@@ -593,6 +702,130 @@ class AttendanceController(Controller):
         if exists:
             raise ApplicationConflictError(f"There is already attendance for this employee on {day:%d %b %Y}")
 
+    async def _today(self, session: AsyncSession, user: m.User, company: m.Business) -> MyAttendanceToday:
+        settings = await attendance_settings(session, company)
+        today, now = _now(company)
+        employee = await _own_employee(session, user, company)
+        row = leave = None
+        if employee is not None:
+            row = await session.scalar(
+                select(m.Attendance).where(m.Attendance.employee_id == employee.id, m.Attendance.work_date == today)
+            )
+            leave = await session.scalar(
+                select(m.LeaveType.name)
+                .join(m.LeaveRequest, m.LeaveRequest.leave_type_id == m.LeaveType.id)
+                .where(
+                    m.LeaveRequest.employee_id == employee.id,
+                    m.LeaveRequest.status == m.ApprovalStatus.APPROVED,
+                    m.LeaveRequest.start_date <= today,
+                    m.LeaveRequest.end_date >= today,
+                )
+                .limit(1)
+            )
+        return MyAttendanceToday(
+            date=today,
+            now=now.strftime("%H:%M"),
+            employee=Employee.from_model(employee) if employee else None,
+            attendance=Attendance.from_model(row) if row else None,
+            on_leave=leave,
+            work_day=today.isoweekday() in settings.work_days,
+            late_after=_late_after(settings).strftime("%H:%M"),
+            settings=AttendanceSettingsData.from_model(settings),
+        )
+
+    @get("/today", operation_id="GetMyAttendanceToday")
+    async def my_today(
+        self,
+        db_session: NamedDependency[AsyncSession],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+    ) -> MyAttendanceToday:
+        """Your Check In / Check Out card for today (company time)."""
+        return await self._today(db_session, current_user, company)
+
+    @post("/check-in", operation_id="CheckIn", status_code=200)
+    async def check_in(
+        self,
+        db_session: NamedDependency[AsyncSession],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+    ) -> MyAttendanceToday:
+        """Check yourself in now: Present up to start + grace (09:10 by default), Late after."""
+        settings = await attendance_settings(db_session, company)
+        if not settings.self_check_in:
+            raise ApplicationClientError("Self check-in is turned off: HR records attendance")
+        employee = await _own_employee(db_session, current_user, company)
+        if employee is None:
+            raise PermissionDeniedException(detail="Your account isn't linked to an employee record. Ask HR.")
+        today, now = _now(company)
+        card = await self._today(db_session, current_user, company)
+        if card.on_leave:
+            raise ApplicationClientError(f"You're on approved {card.on_leave} today")
+        row = await db_session.scalar(
+            select(m.Attendance).where(m.Attendance.employee_id == employee.id, m.Attendance.work_date == today)
+        )
+        if row is not None and row.check_in is not None:
+            raise ApplicationConflictError(f"You already checked in at {row.check_in:%H:%M}")
+        if row is None:
+            row = m.Attendance(employee_id=employee.id, work_date=today)
+            row.employee = employee
+            db_session.add(row)
+        late = today.isoweekday() in settings.work_days and now > _late_after(settings)
+        row.check_in, row.source = now, "Self"
+        row.status = m.AttendanceStatus.LATE if late else m.AttendanceStatus.PRESENT
+        await db_session.flush()
+        return await self._today(db_session, current_user, company)
+
+    @post("/check-out", operation_id="CheckOut", status_code=200)
+    async def check_out(
+        self,
+        db_session: NamedDependency[AsyncSession],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+    ) -> MyAttendanceToday:
+        """Check yourself out now (after checking in today)."""
+        employee = await _own_employee(db_session, current_user, company)
+        if employee is None:
+            raise PermissionDeniedException(detail="Your account isn't linked to an employee record. Ask HR.")
+        today, now = _now(company)
+        row = await db_session.scalar(
+            select(m.Attendance).where(m.Attendance.employee_id == employee.id, m.Attendance.work_date == today)
+        )
+        if row is None or row.check_in is None:
+            raise ApplicationClientError("Check in first")
+        if row.check_out is not None:
+            raise ApplicationConflictError(f"You already checked out at {row.check_out:%H:%M}")
+        row.check_out = max(now, row.check_in)
+        await db_session.flush()
+        return await self._today(db_session, current_user, company)
+
+    @get("/settings", operation_id="GetAttendanceSettings")
+    async def get_settings(
+        self,
+        db_session: NamedDependency[AsyncSession],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+    ) -> AttendanceSettingsData:
+        return AttendanceSettingsData.from_model(await attendance_settings(db_session, company))
+
+    @put("/settings", operation_id="SaveAttendanceSettings", guards=[can_approve])
+    async def save_settings(
+        self,
+        db_session: NamedDependency[AsyncSession],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        data: JSONBody[AttendanceSettingsData],
+    ) -> AttendanceSettingsData:
+        """Working hours (HR, Manager, Admin). Turning automatic Absent on starts it from today."""
+        row = await attendance_settings(db_session, company)
+        if data.auto_absent and not row.auto_absent:
+            row.auto_absent_since = company_today(company)[0]
+        row.work_start = time.fromisoformat(data.work_start)
+        row.grace_minutes, row.work_days = data.grace_minutes, sorted(set(data.work_days))
+        row.self_check_in, row.auto_absent = data.self_check_in, data.auto_absent
+        await db_session.flush()
+        return AttendanceSettingsData.from_model(row)
+
     @get(operation_id="ListAttendance")
     async def list_attendance(
         self,
@@ -605,6 +838,7 @@ class AttendanceController(Controller):
         month: FromQuery[Month | None] = None,
     ) -> Paginated[Attendance]:
         """Newest day first. `day` or `month` ("2026-12") narrows it to that day or month. Only yours unless HR."""
+        await mark_absences(db_session, company)
         own = await _viewer(db_session, current_user, company)
         employee = own or employee
         statement = (
@@ -658,6 +892,7 @@ class AttendanceController(Controller):
         day: FromQuery[date],
     ) -> list[AttendanceSheetRow]:
         """Every employee who isn't inactive (and had joined by then), with that day's attendance and approved leave."""
+        await mark_absences(db_session, company)
         employees = list(
             (
                 await db_session.scalars(
@@ -742,6 +977,7 @@ class AttendanceController(Controller):
                 row.employee = employees[entry.employee_id]
                 db_session.add(row)
             row.status, row.check_in, row.check_out, row.notes = entry.status, check_in, check_out, entry.notes
+            row.source = "HR"
             rows.append(row)
         await db_session.flush()
         return [Attendance.from_model(row) for row in rows]
@@ -769,6 +1005,7 @@ class AttendanceController(Controller):
             row.status = changes["status"]
         if "notes" in changes:
             row.notes = changes["notes"]
+        row.source = "HR"
         await db_session.flush()
         return Attendance.from_model(row)
 
@@ -971,7 +1208,7 @@ class LeaveController(Controller):
             )
         return out
 
-    @post(operation_id="CreateLeaveRequest", guards=[can_create])
+    @post(operation_id="CreateLeaveRequest")
     async def create_leave(
         self,
         db_session: NamedDependency[AsyncSession],
@@ -979,8 +1216,19 @@ class LeaveController(Controller):
         company: NamedDependency[m.Business],
         data: JSONBody[LeaveRequestCreate],
     ) -> LeaveRequest:
-        """Starts Pending. Days default to every day from start to end."""
-        employee = await _employee(db_session, company, data.employee_id)
+        """Starts Pending; days default to every day from start to end.
+
+        HR (HR "create") enters leave for anyone. Everyone else requests their own (their account must be an
+        employee's Login Account), and the people who can approve it are notified.
+        """
+        manager = current_user.has_permission(m.AppModule.HR, m.PermissionAction.CREATE, company.id)
+        own = None if manager else await _viewer(db_session, current_user, company)
+        employee_id = data.employee_id or own
+        if employee_id is None:
+            raise ApplicationClientError("Choose the employee")
+        if own and employee_id != own:
+            raise PermissionDeniedException(detail="You can only request leave for yourself")
+        employee = await _employee(db_session, company, employee_id)
         leave_type = await _leave_type(db_session, company, data.leave_type_id)
         request = m.LeaveRequest(
             employee_id=employee.id,
@@ -994,6 +1242,20 @@ class LeaveController(Controller):
         request.employee, request.leave_type, request.approver = employee, leave_type, None
         await self._check(db_session, request)
         db_session.add(request)
+        if own:
+            when = f"{request.start_date:%d %b} – {request.end_date:%d %b %Y} · {float(request.days):g} day(s)"
+            for approver in await company_members(db_session, company.id):
+                if approver.has_permission(m.AppModule.HR, m.PermissionAction.APPROVE, company.id):
+                    notify(
+                        db_session,
+                        business_id=company.id,
+                        user=approver,
+                        actor=current_user,
+                        kind="leave_requested",
+                        title=f"{employee.name} requested {leave_type.name}",
+                        body=when,
+                        link="/hr/leave",
+                    )
         await db_session.flush()
         return LeaveRequest.from_model(request)
 
@@ -1025,7 +1287,7 @@ class LeaveController(Controller):
         await db_session.flush()
         return LeaveRequest.from_model(request)
 
-    @delete("/{request_id:uuid}", operation_id="DeleteLeaveRequest", guards=[can_delete])
+    @delete("/{request_id:uuid}", operation_id="DeleteLeaveRequest")
     async def delete_leave(
         self,
         db_session: NamedDependency[AsyncSession],
@@ -1033,8 +1295,15 @@ class LeaveController(Controller):
         company: NamedDependency[m.Business],
         request_id: FromPath[UUID],
     ) -> None:
-        """Pending or rejected requests only; approved leave has marked attendance."""
+        """Pending or rejected requests only; approved leave has marked attendance.
+
+        HR (HR "delete") removes any; employees can cancel their own pending requests.
+        """
         request = await self._get(db_session, company, request_id)
+        if not current_user.has_permission(m.AppModule.HR, m.PermissionAction.DELETE, company.id):
+            own = await _viewer(db_session, current_user, company)
+            if request.employee_id != own or request.status != m.ApprovalStatus.PENDING:
+                raise PermissionDeniedException(detail="You can only cancel your own pending requests")
         if request.status == m.ApprovalStatus.APPROVED:
             raise ApplicationClientError("Approved leave can't be deleted")
         await db_session.delete(request)
@@ -1101,12 +1370,13 @@ class LeaveController(Controller):
         }
         for day in dates:
             if day in saved:
-                saved[day].status = m.AttendanceStatus.ON_LEAVE
+                saved[day].status, saved[day].source = m.AttendanceStatus.ON_LEAVE, "Leave"
             else:
                 row = m.Attendance(
                     employee_id=request.employee_id,
                     work_date=day,
                     status=m.AttendanceStatus.ON_LEAVE,
+                    source="Leave",
                     notes=request.leave_type.name,
                 )
                 row.employee = request.employee
@@ -1275,6 +1545,7 @@ class PayrollController(Controller):
         Basic = their basic salary. Unpaid leave (approved) and Absent days in the month are deducted at
         basic / days in the month. Employees who already have a line for the month are left as they are.
         """
+        await mark_absences(db_session, company)
         first, last = _month(data.month)
         employees = list(
             (
@@ -1409,7 +1680,49 @@ class PayrollController(Controller):
         company: NamedDependency[m.Business],
         record_id: FromPath[UUID],
     ) -> None:
-        """Pending lines only; run the month again to recreate it."""
+        """Delete one payroll line, Pending or Paid (a paid one is removed from the records for good).
+
+        Run the month again to recreate it.
+        """
         row = await self._get(db_session, company, record_id)
-        self._pending(row)
         await db_session.delete(row)
+
+    @delete("/run", operation_id="DeletePayrollRun", guards=[can_delete], status_code=200)
+    async def delete_run(
+        self,
+        db_session: NamedDependency[AsyncSession],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        month: FromQuery[Month],
+    ) -> dict[str, int]:
+        """Undo "Run Payroll" for a month: every Pending line goes. Paid lines stay (undo their payment first)."""
+        rows = list(
+            (
+                await db_session.scalars(
+                    select(m.PayrollRecord)
+                    .join(m.Employee, m.PayrollRecord.employee_id == m.Employee.id)
+                    .where(m.Employee.business_id == company.id, m.PayrollRecord.period_month == _month(month)[0])
+                )
+            ).unique()
+        )
+        pending = [r for r in rows if r.status == m.PayrollStatus.PENDING]
+        for row in pending:
+            await db_session.delete(row)
+        return {"deleted": len(pending), "paid": len(rows) - len(pending)}
+
+    @post("/{record_id:uuid}/unpay", operation_id="UndoPayrollPayment", guards=[can_approve], status_code=200)
+    async def undo_payment(
+        self,
+        db_session: NamedDependency[AsyncSession],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        record_id: FromPath[UUID],
+    ) -> PayrollRecord:
+        """Back to Pending (e.g. marked paid by mistake), so it can be changed or deleted."""
+        row = await self._get(db_session, company, record_id)
+        if row.status != m.PayrollStatus.PAID:
+            raise ApplicationClientError(f"{row.employee.name}'s payroll isn't paid")
+        row.status, row.payment_date, row.payment_method, row.paid_at = m.PayrollStatus.PENDING, None, None, None
+        await db_session.flush()
+        await db_session.refresh(row, ["net_pay"])
+        return PayrollRecord.from_model(row)
