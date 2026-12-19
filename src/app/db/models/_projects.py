@@ -35,7 +35,7 @@ class Board(BusinessScopedMixin, UUIDv7AuditBase):
         pg_enum(BoardStatus, "board_status"), default=BoardStatus.PLANNING, server_default=BoardStatus.PLANNING.value
     )
     visibility: Mapped[Visibility] = mapped_column(
-        pg_enum(Visibility, "board_visibility"), default=Visibility.WORKSPACE, server_default=Visibility.WORKSPACE.value
+        pg_enum(Visibility, "board_visibility"), default=Visibility.PRIVATE, server_default=Visibility.PRIVATE.value
     )
     due_date: Mapped[date | None] = mapped_column(Date, default=None)
 

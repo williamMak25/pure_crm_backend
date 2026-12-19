@@ -29,11 +29,10 @@ class Board(CamelizedBaseStruct):
     status: m.BoardStatus
     task_count: int
     due_date: dt.date | None
-    visibility: m.Visibility
     can_edit: bool = False
     """Rename the board, add lists and cards, edit cards. False for Viewers ("Board Detail (For Employee)")."""
     can_manage: bool = False
-    """Share, change member access and visibility, delete the board."""
+    """Share, change member access, delete the board."""
 
 
 class ProjectSpace(CamelizedBaseStruct):
@@ -51,12 +50,10 @@ class BoardCreate(CamelizedBaseStruct):
     """New board in the selected project."""
 
     title: Title
-    visibility: m.Visibility = m.Visibility.WORKSPACE
 
 
 class BoardUpdate(CamelizedBaseStruct, omit_defaults=True):
     title: Title | msgspec.UnsetType = msgspec.UNSET
-    visibility: m.Visibility | msgspec.UnsetType = msgspec.UNSET
 
 
 class BoardMember(UserSummary, kw_only=True):

@@ -10,6 +10,8 @@ from sqlalchemy import select
 
 from app.db import models as m
 
+ADMIN_ROLE = "Admin"
+
 
 class BoardService(service.SQLAlchemyAsyncRepositoryService[m.Board]):
     class Repo(repository.SQLAlchemyAsyncRepository[m.Board]):
@@ -41,20 +43,29 @@ class BoardAccess:
     """The main company, whose roles and members decide access (the board's project may differ)."""
 
 
+def sees_every_board(user: m.User, company_id: UUID) -> bool:
+    """Superusers and the company's Super Admin and Admin roles, who share boards with everyone else."""
+    role = user.role_in(company_id)
+    return user.is_superuser or (role is not None and (role.is_system or role.name == ADMIN_ROLE))
+
+
 def access_for(user: m.User, board: m.Board, member: m.BoardMember | None, company_id: UUID) -> BoardAccess | None:
     """None when the board is invisible to the user.
 
     Boards belong to a project (`board.business_id`), but people and roles all belong to the main company
     (`company_id`), so membership and permissions are checked there.
 
-    - Admins (superusers) can do everything.
-    - Private boards are visible to their members only; workspace/public boards to anyone in the company.
+    - Super Admins and Admins (`sees_every_board`) see and manage every board.
+    - Everyone else sees a board only once it is shared with them (they are a member).
     - Editing needs the Projects "update" permission and Admin/Member access on the board (or being its creator).
-    - Managing (share, member access, visibility, delete) needs Admin access on the board or being its creator.
+    - Managing (share, member access, delete) needs Admin access on the board or being its creator.
     """
     if user.is_superuser:
         return BoardAccess(board, member, can_edit=True, can_manage=True, company_id=company_id)
-    if member is None and (board.visibility == m.Visibility.PRIVATE or not user.membership(company_id)):
+    if sees_every_board(user, company_id):
+        can_update = user.has_permission(m.AppModule.PROJECTS, m.PermissionAction.UPDATE, company_id)
+        return BoardAccess(board, member, can_edit=can_update, can_manage=True, company_id=company_id)
+    if member is None or not user.membership(company_id):
         return None
     is_creator = board.created_by == user.id
     is_admin = member is not None and member.access == m.BoardAccess.ADMIN

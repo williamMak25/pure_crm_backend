@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import calendar
 import secrets
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
@@ -33,6 +33,9 @@ from app.domain.crm.filters import company_today
 from app.domain.hr.schemas import (
     Attendance,
     AttendanceCreate,
+    AttendanceRegister,
+    AttendanceRegisterDay,
+    AttendanceRegisterRow,
     AttendanceSettingsData,
     AttendanceSheet,
     AttendanceSheetRow,
@@ -172,8 +175,11 @@ def _check_times(check_in: time | None, check_out: time | None) -> None:
 
 def _month(value: str) -> tuple[date, date]:
     """First and last day of a "2026-12" month."""
-    year, month = (int(part) for part in value.split("-"))
-    return date(year, month, 1), date(year, month, calendar.monthrange(year, month)[1])
+    try:
+        year, month = (int(part) for part in value.split("-"))
+        return date(year, month, 1), date(year, month, calendar.monthrange(year, month)[1])
+    except ValueError:
+        raise ApplicationClientError(f"Unknown month '{value}'. Use YYYY-MM, e.g. 2026-12") from None
 
 
 def _month_label(month: str) -> str:
@@ -857,6 +863,69 @@ class AttendanceController(Controller):
             statement = statement.where(m.Attendance.employee_id == employee)
         items, total = await _page(db_session, statement, list_query, m.Attendance.work_date.desc(), m.Employee.name)
         return _paginated([Attendance.from_model(a) for a in items], total, list_query)
+
+    @get("/register", operation_id="GetAttendanceRegister")
+    async def attendance_register(
+        self,
+        db_session: NamedDependency[AsyncSession],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        list_query: NamedDependency[ListQuery],
+        month: FromQuery[Month],
+    ) -> AttendanceRegister:
+        """A month at a glance: every employee who isn't inactive (and had joined by the month's end), plus anyone
+        with attendance that month, with each day's attendance and the month's totals. Only yours unless HR."""
+        await mark_absences(db_session, company)
+        own = await _viewer(db_session, current_user, company)
+        settings = await attendance_settings(db_session, company)
+        first, last = _month(month)
+        recorded = select(m.Attendance.employee_id).where(m.Attendance.work_date.between(first, last))
+        statement = select(m.Employee).where(
+            m.Employee.business_id == company.id,
+            *_employee_search(list_query.search),
+            or_(
+                (m.Employee.status != m.EmployeeStatus.INACTIVE)
+                & or_(m.Employee.join_date.is_(None), m.Employee.join_date <= last),
+                m.Employee.id.in_(recorded),
+            ),
+        )
+        if own:
+            statement = statement.where(m.Employee.id == own)
+        employees = list((await db_session.scalars(statement.order_by(m.Employee.name))).unique())
+        days = [first + timedelta(days=i) for i in range(_days(first, last))]
+        saved: dict[tuple[UUID, date], m.Attendance] = {
+            (a.employee_id, a.work_date): a
+            for a in (
+                await db_session.scalars(
+                    select(m.Attendance).where(
+                        m.Attendance.employee_id.in_([e.id for e in employees]),
+                        m.Attendance.work_date.between(first, last),
+                    )
+                )
+            ).unique()
+        }
+        rows = []
+        for e in employees:
+            cells = [saved.get((e.id, day)) for day in days]
+            count = Counter(a.status for a in cells if a)
+            rows.append(
+                AttendanceRegisterRow(
+                    employee_id=e.id,
+                    employee_no=e.employee_no,
+                    employee=e.name,
+                    days=[Attendance.from_model(a) if a else None for a in cells],
+                    present=count[m.AttendanceStatus.PRESENT],
+                    late=count[m.AttendanceStatus.LATE],
+                    absent=count[m.AttendanceStatus.ABSENT],
+                    on_leave=count[m.AttendanceStatus.ON_LEAVE],
+                )
+            )
+        return AttendanceRegister(
+            month=month,
+            today=company_today(company)[0],
+            days=[AttendanceRegisterDay(date=day, work_day=day.isoweekday() in settings.work_days) for day in days],
+            rows=rows,
+        )
 
     @post(operation_id="CreateAttendance", guards=[can_create])
     async def create_attendance(

@@ -220,6 +220,34 @@ class AttendanceUpdate(CamelizedBaseStruct, omit_defaults=True):
     notes: Notes | None | msgspec.UnsetType = msgspec.UNSET
 
 
+class AttendanceRegisterDay(CamelizedBaseStruct):
+    date: dt.date
+    work_day: bool
+    """One of the company's working days (Settings → working days)."""
+
+
+class AttendanceRegisterRow(CamelizedBaseStruct):
+    """One employee's month: `days` lines up with the register's days (None = nothing recorded)."""
+
+    employee_id: UUID
+    employee_no: str
+    employee: str
+    days: list[Attendance | None]
+    present: int
+    late: int
+    absent: int
+    on_leave: int
+
+
+class AttendanceRegister(CamelizedBaseStruct):
+    """The monthly register (muster roll): one row per employee, one column per day."""
+
+    month: str
+    today: dt.date
+    days: list[AttendanceRegisterDay]
+    rows: list[AttendanceRegisterRow]
+
+
 class AttendanceMark(CamelizedBaseStruct):
     employee_id: UUID
     status: m.AttendanceStatus

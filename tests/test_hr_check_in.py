@@ -120,3 +120,33 @@ async def test_automatic_absent(client: AsyncTestClient[Litestar]) -> None:
     fixed = (await client.patch(f"/api/hr/attendance/{absent['id']}", json={"status": "Present"})).json()
     assert (fixed["status"], fixed["source"]) == ("Present", "HR")
     await _settings(client, autoAbsent=False)
+
+
+async def test_monthly_register(client: AsyncTestClient[Litestar]) -> None:
+    await login(client, ADMIN)
+    use_company(client, "PURE Education")
+    await _settings(client, workDays=[1, 2, 3, 4, 5])
+    employee, account = await _staff_employee(client, joinDate="2025-01-01")
+    other = (await client.post("/api/hr/employees", json={"name": unique("Other"), "joinDate": "2025-01-01"})).json()
+    for day, status in (("2025-03-03", "Present"), ("2025-03-04", "Late"), ("2025-03-05", "Absent")):
+        body = {"employeeId": employee["id"], "date": day, "status": status, "checkIn": "09:00", "checkOut": "17:30"}
+        assert (await client.post("/api/hr/attendance", json=body)).status_code == 201
+
+    register = (
+        await client.get("/api/hr/attendance/register", params={"month": "2025-03", "search": employee["name"]})
+    ).json()
+    assert register["month"] == "2025-03" and len(register["days"]) == 31
+    assert register["days"][0] == {"date": "2025-03-01", "workDay": False}  # a Saturday
+    assert register["days"][2]["workDay"] is True
+    [row] = register["rows"]
+    assert row["employeeId"] == employee["id"]
+    assert [d["status"] if d else None for d in row["days"][2:6]] == ["Present", "Late", "Absent", None]
+    assert row["days"][2]["hours"] == 8.5
+    assert (row["present"], row["late"], row["absent"], row["onLeave"]) == (1, 1, 1, 0)
+    assert (await client.get("/api/hr/attendance/register", params={"month": "2025-13"})).status_code == 400
+
+    # An employee sees only their own row.
+    await login(client, account)
+    mine = (await client.get("/api/hr/attendance/register", params={"month": "2025-03"})).json()
+    assert [r["employeeId"] for r in mine["rows"]] == [employee["id"]]
+    assert other["id"] not in {r["employeeId"] for r in mine["rows"]}

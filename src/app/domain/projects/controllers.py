@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from datetime import UTC, datetime
 from typing import Annotated, Any
 from uuid import UUID
 
-from litestar import Controller, delete, get, patch, post
+from litestar import Controller, Response, delete, get, patch, post
+from litestar.background_tasks import BackgroundTask
 from litestar.di import NamedDependency, Provide
 from litestar.exceptions import NotFoundException
 from litestar.params import FromPath, JSONBody, QueryParameter
@@ -16,7 +18,9 @@ from sqlalchemy import and_, case, exists, func, or_, select, update
 
 from app.db import models as m
 from app.domain.accounts.guards import requires_company_super_admin, requires_permission
+from app.domain.accounts.members import has_placeholder_email
 from app.domain.accounts.schemas import UserSummary
+from app.domain.notifications.controllers import notify
 from app.domain.organization.scope import ListQuery, company_members, provide_list_query, provide_project
 from app.domain.projects.schemas import (
     ArchivedTask,
@@ -52,10 +56,14 @@ from app.domain.projects.services import (
     provide_board_service,
     provide_task_service,
     require,
+    sees_every_board,
 )
+from app.lib.email import Email, EmailError, send_email
 from app.lib.exceptions import ApplicationClientError
 from app.lib.schema import Paginated
+from app.lib.settings import get_settings
 
+logger = logging.getLogger(__name__)
 can_read = requires_permission(m.AppModule.PROJECTS, m.PermissionAction.READ)
 can_create = requires_permission(m.AppModule.PROJECTS, m.PermissionAction.CREATE)
 can_update = requires_permission(m.AppModule.PROJECTS, m.PermissionAction.UPDATE)
@@ -126,11 +134,11 @@ class ProjectController(Controller):
             stats, stats.c.board_id == m.Board.id
         )
 
-        # The selected project's boards: private ones only for their members.
+        # The selected project's boards: only those shared with the user, unless they see every board.
         filters: list[Any] = [m.Board.business_id == project.id]
-        if not current_user.is_superuser:
+        if not sees_every_board(current_user, company.id):
             is_member = exists().where(m.BoardMember.board_id == m.Board.id, m.BoardMember.user_id == current_user.id)
-            filters.append(or_(is_member, m.Board.visibility != m.Visibility.PRIVATE))
+            filters.append(is_member)
         if list_query.search:
             filters.append(m.Board.title.ilike(f"%{_escape(list_query.search)}%", escape="\\"))
         if list_query.status:
@@ -177,9 +185,7 @@ class ProjectController(Controller):
         """New board in the selected project, with the default lists. The creator becomes its admin."""
         session = boards_service.repository.session
         business = project
-        board = m.Board(
-            business_id=business.id, title=data.title, visibility=data.visibility, created_by=current_user.id
-        )
+        board = m.Board(business_id=business.id, title=data.title, created_by=current_user.id)
         board.business = business
         board = await boards_service.create(board)
         member = m.BoardMember(board_id=board.id, user_id=current_user.id, access=m.BoardAccess.ADMIN)
@@ -210,10 +216,10 @@ class ProjectController(Controller):
         board_id: FromPath[UUID],
         data: JSONBody[BoardUpdate],
     ) -> BoardDetail:
-        """Rename (editors) or change visibility (board admins)."""
+        """Rename (editors)."""
         access = await load_access(boards_service, current_user, board_id, company)
         changes = data.to_dict()
-        require(access.can_manage if "visibility" in changes else access.can_edit, MANAGE_ONLY)
+        require(access.can_edit, READ_ONLY)
         for key, value in changes.items():
             setattr(access.board, key, value)
         await boards_service.update(access.board)
@@ -240,8 +246,8 @@ class ProjectController(Controller):
         company: NamedDependency[m.Business],
         board_id: FromPath[UUID],
         data: JSONBody[MemberAdd],
-    ) -> BoardMember:
-        """ "Share Board": add someone by email, full name or id."""
+    ) -> Response[BoardMember]:
+        """ "Share Board": add someone by email, full name or id. They get a notification and an email."""
         access = await load_access(boards_service, current_user, board_id, company)
         require(access.can_manage, MANAGE_ONLY)
         session = boards_service.repository.session
@@ -256,8 +262,22 @@ class ProjectController(Controller):
         member = m.BoardMember(board_id=board_id, user_id=user.id, access=data.access)
         member.user = user
         session.add(member)
+        board = access.board
+        notify(
+            session,
+            business_id=company.id,
+            user=user,
+            actor=current_user,
+            kind="board_shared",
+            title=f"{current_user.name} shared “{board.title}” with you",
+            body=f"{data.access.value}: you can {ACCESS_MEANING[data.access]}.",
+            link=_board_link(board),
+        )
         await session.flush()
-        return _member(member, company.id)
+        # Emailed after the response, so a slow or failed email never holds up or undoes the share.
+        send = user.id != current_user.id and not has_placeholder_email(user)
+        email = BackgroundTask(_send_quietly, _shared_email(user, current_user, board, data.access)) if send else None
+        return Response(_member(member, company.id), status_code=201, background=email)
 
     @patch("/board-members/{member_id:uuid}", operation_id="UpdateBoardMember", guards=[can_update])
     async def update_member(
@@ -268,9 +288,20 @@ class ProjectController(Controller):
         member_id: FromPath[UUID],
         data: JSONBody[MemberUpdate],
     ) -> BoardMember:
-        member, _ = await _managed_member(boards_service, current_user, company, member_id)
+        member, access = await _managed_member(boards_service, current_user, company, member_id)
         if member.access == m.BoardAccess.ADMIN and data.access != m.BoardAccess.ADMIN:
             await _keep_an_admin(boards_service, member)
+        if member.access != data.access:
+            notify(
+                boards_service.repository.session,
+                business_id=company.id,
+                user=member.user,
+                actor=current_user,
+                kind="board_access",
+                title=f"Your access to “{access.board.title}” is now {data.access.value}",
+                body=f"You can {ACCESS_MEANING[data.access]}.",
+                link=_board_link(access.board),
+            )
         member.access = data.access
         await boards_service.repository.session.flush()
         return _member(member, company.id)
@@ -709,10 +740,47 @@ def _board(
         status=status,
         task_count=task_count,
         due_date=due,
-        visibility=board.visibility,
         can_edit=access.can_edit if access else False,
         can_manage=access.can_manage if access else False,
     )
+
+
+ACCESS_MEANING = {
+    m.BoardAccess.ADMIN: "edit the board and share it with others",
+    m.BoardAccess.MEMBER: "add and edit cards",
+    m.BoardAccess.VIEWER: "view the cards and comment",
+}
+"""What each board access lets someone do, for share notifications and emails."""
+
+
+def _board_link(board: m.Board) -> str:
+    return f"/projects/{board.id}"
+
+
+def _shared_email(user: m.User, actor: m.User, board: m.Board, access: m.BoardAccess) -> Email:
+    """ "You've been given access": the board's name, the access level and a link to open it."""
+    url = get_settings().storage.PUBLIC_URL.rstrip("/") + _board_link(board)
+    text = (
+        f"Hi {user.name},\n\n"
+        f"{actor.name} shared the board “{board.title}” ({board.business.name}) with you on PURE ERP.\n"
+        f"Your access: {access.value}. You can {ACCESS_MEANING[access]}.\n\n"
+        f"Open the board: {url}\n"
+    )
+    return Email(
+        to=user.email,
+        subject=f"{actor.name} shared “{board.title}” with you",
+        text=text,
+        sender_name=board.business.name,
+        reply_to=None if has_placeholder_email(actor) else actor.email,
+    )
+
+
+async def _send_quietly(email: Email) -> None:
+    """A share notice: when it can't be sent, the share still stands and the bell still has it."""
+    try:
+        await send_email(email)
+    except EmailError:
+        logger.warning("Board share email to %s was not sent", email.to)
 
 
 def _member(member: m.BoardMember, business_id: UUID) -> BoardMember:

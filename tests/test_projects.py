@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from tests.conftest import ADMIN, SALES
+from tests.conftest import ADMIN, MANAGER, SALES
 from tests.test_auth import login
 from tests.test_crm import unique
 
@@ -100,7 +100,7 @@ async def test_board_lists_cards_and_status(client: AsyncTestClient[Litestar]) -
 async def test_board_sharing_and_access(client: AsyncTestClient[Litestar]) -> None:
     await login(client, ADMIN)
     board = await make_board(client)
-    secret = await make_board(client, visibility="private")
+    secret = await make_board(client)  # never shared
     card = (await client.post(f"/api/projects/lists/{board['lists'][0]['id']}/tasks", json={"title": "Plan"})).json()
 
     candidates = (await client.get(f"/api/projects/boards/{board['id']}/candidates")).json()
@@ -140,7 +140,46 @@ async def test_board_sharing_and_access(client: AsyncTestClient[Litestar]) -> No
     await login(client, SALES)
     edited = await client.patch(f"/api/projects/tasks/{card['id']}", json={"title": "Plan v2"})
     assert edited.status_code == 200 and edited.json()["title"] == "Plan v2"
-    assert (await client.patch(f"/api/projects/boards/{board['id']}", json={"visibility": "public"})).status_code == 403
+    assert (await client.delete(f"/api/projects/boards/{board['id']}")).status_code == 403  # members can't delete
+
+
+async def test_boards_are_share_only(client: AsyncTestClient[Litestar]) -> None:
+    """A board is visible only once it is shared, except to Super Admins and Admins, who see every board."""
+    from app.cli.commands import _create_user
+    from app.config import alchemy
+
+    admin_role = (f"{unique('boardadmin').replace(' ', '.').lower()}@test.local", "Admin123!")
+    async with alchemy.get_session() as session:
+        await _create_user(session, admin_role[0], "Board Admin", admin_role[1], "Admin", ("pure-education",))
+        await session.commit()
+
+    await login(client, MANAGER)
+    board = await make_board(client)
+    await client.post("/api/auth/logout")
+
+    # Another role sees nothing until the board is shared with them.
+    await login(client, SALES)
+    listed = {b["id"] for b in (await client.get("/api/projects/boards", params={"pageSize": 100})).json()["items"]}
+    assert board["id"] not in listed
+    assert (await client.get(f"/api/projects/boards/{board['id']}")).status_code == 404
+    await client.post("/api/auth/logout")
+
+    # The Admin role sees and manages every board, so they can share it.
+    await login(client, admin_role)
+    listed = {b["id"] for b in (await client.get("/api/projects/boards", params={"pageSize": 100})).json()["items"]}
+    assert board["id"] in listed
+    view = (await client.get(f"/api/projects/boards/{board['id']}")).json()
+    assert view["canManage"] is True
+    shared = await client.post(
+        f"/api/projects/boards/{board['id']}/members", json={"user": SALES[0], "access": "Member"}
+    )
+    assert shared.status_code == 201, shared.text
+    await client.post("/api/auth/logout")
+
+    await login(client, SALES)
+    listed = {b["id"] for b in (await client.get("/api/projects/boards", params={"pageSize": 100})).json()["items"]}
+    assert board["id"] in listed
+    assert (await client.get(f"/api/projects/boards/{board['id']}")).json()["canEdit"] is True
 
 
 async def test_boards_are_listed_per_project(client: AsyncTestClient[Litestar]) -> None:
@@ -259,3 +298,31 @@ async def test_archived_cards_can_be_restored_or_deleted(client: AsyncTestClient
     await login(client, SALES)
     assert len((await client.get(f"/api/projects/boards/{board['id']}/archived")).json()) == 1
     assert (await client.post(f"/api/projects/tasks/{first['id']}/restore")).status_code == 403
+
+
+async def test_sharing_notifies_and_emails(client: AsyncTestClient[Litestar]) -> None:
+    from app.lib.email import outbox
+
+    await login(client, MANAGER)
+    board = await make_board(client)
+    outbox.clear()
+    shared = await client.post(
+        f"/api/projects/boards/{board['id']}/members", json={"user": SALES[0], "access": "Viewer"}
+    )
+    assert shared.status_code == 201, shared.text
+    [email] = outbox
+    assert email.to == SALES[0] and board["title"] in email.subject
+    assert f"/projects/{board['id']}" in email.text and "Viewer" in email.text
+    assert (
+        await client.patch(f"/api/projects/board-members/{shared.json()['memberId']}", json={"access": "Member"})
+    ).status_code == 200
+    await client.post("/api/auth/logout")
+
+    await login(client, SALES)
+    items = (await client.get("/api/notifications")).json()["items"]
+    mine = [n for n in items if n["link"] == f"/projects/{board['id']}"]
+    assert [n["title"] for n in mine] == [
+        f"Your access to “{board['title']}” is now Member",
+        f"Test Manager shared “{board['title']}” with you",
+    ]
+    assert len(outbox) == 1  # access changes notify in the app only
