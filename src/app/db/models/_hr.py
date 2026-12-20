@@ -216,7 +216,7 @@ class KpiTarget(BusinessScopedMixin, UUIDv7AuditBase):
 
 class PerformanceReview(BusinessScopedMixin, UUIDv7AuditBase):
     """A quarterly review by a manager: competency ratings and comments, combined with the quarter's KPI score.
-    Locked once submitted; the employee sees it only then."""
+    The employee sees it once submitted. Editing a submitted review keeps the earlier one as a version."""
 
     __tablename__ = "performance_review"
     __table_args__ = (
@@ -237,6 +237,26 @@ class PerformanceReview(BusinessScopedMixin, UUIDv7AuditBase):
     submitted_at: Mapped[datetime | None] = mapped_column(DateTimeUTC(timezone=True), default=None)
 
     employee: Mapped[Employee] = relationship(lazy="joined", innerjoin=True)
+    reviewer: Mapped[User | None] = relationship(lazy="joined")
+
+
+class PerformanceReviewVersion(UUIDv7AuditBase):
+    """An earlier submitted state of a review, kept when the review is edited (its performance history)."""
+
+    __tablename__ = "performance_review_version"
+    __table_args__ = (UniqueConstraint("review_id", "version", name="uq_performance_review_version"),)
+
+    review_id: Mapped[UUID] = mapped_column(ForeignKey("performance_review.id", ondelete="CASCADE"), index=True)
+    version: Mapped[int] = mapped_column(Integer)
+    """1 = the first submission, 2 = the first edit's predecessor, and so on."""
+    ratings: Mapped[dict[str, int]] = mapped_column(JSONB, default=dict, server_default="{}")
+    comments: Mapped[str | None] = mapped_column(Text, default=None)
+    kpi_score: Mapped[Decimal | None] = mapped_column(Numeric(6, 2), default=None)
+    final_score: Mapped[Decimal | None] = mapped_column(Numeric(6, 2), default=None)
+    reviewer_id: Mapped[UUID | None] = mapped_column(ForeignKey("user_account.id", ondelete="SET NULL"), default=None)
+    submitted_at: Mapped[datetime] = mapped_column(DateTimeUTC(timezone=True))
+    """When this version was submitted."""
+
     reviewer: Mapped[User | None] = relationship(lazy="joined")
 
 

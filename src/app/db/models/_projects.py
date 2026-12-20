@@ -37,6 +37,8 @@ class Board(BusinessScopedMixin, UUIDv7AuditBase):
     visibility: Mapped[Visibility] = mapped_column(
         pg_enum(Visibility, "board_visibility"), default=Visibility.PRIVATE, server_default=Visibility.PRIVATE.value
     )
+    color: Mapped[str | None] = mapped_column(String(20), default=None)
+    """The board's colour on the Project & Board page (the card label palette), or none."""
     due_date: Mapped[date | None] = mapped_column(Date, default=None)
 
     lists: Mapped[list[TaskList]] = relationship(
@@ -97,15 +99,34 @@ class Task(UUIDv7AuditBase):
     checklist: Mapped[list[ChecklistItem]] = relationship(
         lazy="selectin", cascade="all, delete-orphan", order_by="ChecklistItem.position"
     )
+    """Every item of every checklist (for the card's done/total counts)."""
+    checklists: Mapped[list[TaskChecklist]] = relationship(
+        lazy="selectin", cascade="all, delete-orphan", order_by="TaskChecklist.position"
+    )
+
+
+class TaskChecklist(UUIDv7AuditBase):
+    """One of a card's checklists (a card can have several, each with its own items)."""
+
+    __tablename__ = "task_checklist"
+
+    task_id: Mapped[UUID] = mapped_column(ForeignKey("task.id", ondelete="CASCADE"), index=True)
+    title: Mapped[str] = mapped_column(String(200))
+    position: Mapped[int] = mapped_column(Integer, default=0)
+    """Its items are the card's `checklist` rows with this `checklist_id` (deleted with it by the database)."""
 
 
 class ChecklistItem(UUIDv7AuditBase):
     __tablename__ = "checklist_item"
 
     task_id: Mapped[UUID] = mapped_column(ForeignKey("task.id", ondelete="CASCADE"), index=True)
+    checklist_id: Mapped[UUID] = mapped_column(ForeignKey("task_checklist.id", ondelete="CASCADE"), index=True)
     text: Mapped[str] = mapped_column(String(500))
     done: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     position: Mapped[int] = mapped_column(Integer, default=0)
+
+    owner_checklist: Mapped[TaskChecklist] = relationship(lazy="raise")
+    """Set `checklist_id` instead; this link makes new checklists save before their items."""
 
 
 class TaskComment(UUIDv7AuditBase):

@@ -114,7 +114,8 @@ async def test_pipeline(client: AsyncTestClient[Litestar]) -> None:
     assert card["owner"]["name"] == "Test Admin" and card["owner"]["role"] == "Super Admin"
     lead = (await client.get(f"/api/crm/leads/{card['contactId']}")).json()
     assert lead["status"] == "Qualified" and lead["dealId"] == card["id"]
-    assert (await client.get(f"/api/crm/contacts/{card['contactId']}")).status_code == 404  # not a student
+    in_list = (await client.get(f"/api/crm/contacts/{card['contactId']}")).json()  # on the pipeline = a contact
+    assert in_list["pipeline"]["dealId"] == card["id"]
 
     moved = await client.patch(f"/api/crm/deals/{card['id']}", json={"stageId": contacted["id"], "rating": 2})
     assert moved.status_code == 200, moved.text

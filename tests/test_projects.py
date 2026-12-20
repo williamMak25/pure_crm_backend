@@ -326,3 +326,69 @@ async def test_sharing_notifies_and_emails(client: AsyncTestClient[Litestar]) ->
         f"Test Manager shared “{board['title']}” with you",
     ]
     assert len(outbox) == 1  # access changes notify in the app only
+
+
+async def test_several_checklists_per_card(client: AsyncTestClient[Litestar]) -> None:
+    await login(client, ADMIN)
+    board = await make_board(client)
+    card = (await client.post(f"/api/projects/lists/{board['lists'][0]['id']}/tasks", json={"title": "Visa"})).json()
+    base = f"/api/projects/tasks/{card['id']}"
+
+    # An item without a checklist goes into a "Checklist" made for it; more checklists can be added.
+    await client.post(f"{base}/checklist", json={"text": "Passport copy"})
+    docs = (await client.post(f"{base}/checklists", json={"title": "Documents"})).json()
+    assert docs["title"] == "Documents" and docs["items"] == []
+    fees = (await client.post(f"{base}/checklists", json={"title": "Fees"})).json()
+    paid = (await client.post(f"{base}/checklist", json={"text": "Visa fee", "checklistId": fees["id"]})).json()
+    await client.post(f"{base}/checklist", json={"text": "Bank statement", "checklistId": docs["id"]})
+    await client.patch(f"/api/projects/checklist-items/{paid['id']}", json={"done": True})
+
+    detail = (await client.get(base)).json()
+    assert [(c["title"], [i["text"] for i in c["items"]]) for c in detail["checklists"]] == [
+        ("Checklist", ["Passport copy"]),
+        ("Documents", ["Bank statement"]),
+        ("Fees", ["Visa fee"]),
+    ]
+    assert (detail["checklistDone"], detail["checklistTotal"]) == (1, 3)
+
+    assert (await client.patch(f"/api/projects/checklists/{docs['id']}", json={"title": "Docs"})).status_code == 200
+    copied = (await client.post(f"{base}/copy")).json()
+    copy = (await client.get(f"/api/projects/tasks/{copied['id']}")).json()
+    assert [c["title"] for c in copy["checklists"]] == ["Checklist", "Docs", "Fees"]
+    assert copy["checklistTotal"] == 3 and copy["checklistDone"] == 1
+
+    assert (await client.delete(f"/api/projects/checklists/{fees['id']}")).status_code == 204
+    after = (await client.get(base)).json()
+    assert [c["title"] for c in after["checklists"]] == ["Checklist", "Docs"] and after["checklistTotal"] == 2
+    other = await client.post(f"{base}/checklist", json={"text": "x", "checklistId": copy["checklists"][0]["id"]})
+    assert other.status_code == 404  # another card's checklist
+
+
+async def test_board_color(client: AsyncTestClient[Litestar]) -> None:
+    await login(client, ADMIN)
+    board = await make_board(client, color="purple")
+    assert board["color"] == "purple"
+    listed = (await client.get("/api/projects/boards", params={"search": board["title"].split()[-1]})).json()
+    assert listed["items"][0]["color"] == "purple"
+    changed = await client.patch(f"/api/projects/boards/{board['id']}", json={"color": "sky"})
+    assert changed.status_code == 200 and changed.json()["color"] == "sky"
+    cleared = await client.patch(f"/api/projects/boards/{board['id']}", json={"color": None})
+    assert cleared.json()["color"] is None
+    assert (await client.patch(f"/api/projects/boards/{board['id']}", json={"color": "brown"})).status_code == 400
+
+
+async def test_change_a_label_on_every_card(client: AsyncTestClient[Litestar]) -> None:
+    await login(client, ADMIN)
+    board = await make_board(client)
+    todo = board["lists"][0]["id"]
+    one = (await client.post(f"/api/projects/lists/{todo}/tasks", json={"title": "One"})).json()
+    two = (await client.post(f"/api/projects/lists/{todo}/tasks", json={"title": "Two"})).json()
+    await client.patch(f"/api/projects/tasks/{one['id']}", json={"labels": ["red:Urgent", "green"]})
+    await client.patch(f"/api/projects/tasks/{two['id']}", json={"labels": ["blue", "red:Urgent", "orange:Urgent"]})
+
+    changed = await client.post(
+        f"/api/projects/boards/{board['id']}/labels", json={"label": "red:Urgent", "to": "orange:Urgent"}
+    )
+    assert changed.status_code == 200 and changed.json() == 2
+    assert (await client.get(f"/api/projects/tasks/{one['id']}")).json()["labels"] == ["orange:Urgent", "green"]
+    assert (await client.get(f"/api/projects/tasks/{two['id']}")).json()["labels"] == ["blue", "orange:Urgent"]

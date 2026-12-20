@@ -27,12 +27,13 @@ from zoneinfo import ZoneInfo
 
 from litestar import Controller, get, post, put
 from litestar.di import NamedDependency
-from litestar.exceptions import NotFoundException
+from litestar.exceptions import NotFoundException, PermissionDeniedException
 from litestar.params import FromPath, FromQuery, JSONBody, QueryParameter
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import models as m
+from app.domain.accounts.guards import is_company_super_admin
 from app.domain.crm.filters import company_today
 from app.domain.hr.controllers import _employee, _month, _viewer, can_approve, mark_absences
 from app.domain.hr.schemas import (
@@ -47,6 +48,7 @@ from app.domain.hr.schemas import (
     ReviewInput,
     ReviewMonth,
     ReviewSummary,
+    ReviewVersion,
     Scorecard,
     ScorecardSummary,
     ScoreSeries,
@@ -61,6 +63,14 @@ KPI_WEIGHT = 70
 """Share of the KPI score in a review's final score; the rest is the manager's rating."""
 COMPETENCIES = ("Quality of work", "Teamwork", "Communication", "Reliability", "Initiative")
 NOT_STARTED, DRAFT, SUBMITTED = "Not started", "Draft", "Submitted"
+EDIT_SUBMITTED_ROLE = "Manager"
+"""Besides Super Admin, the role that may edit a review after it is submitted (the client's choice)."""
+
+
+def can_edit_submitted(user: m.User, company: m.Business) -> bool:
+    role = user.role_in(company.id)
+    return is_company_super_admin(user, company.id) or (role is not None and role.name == EDIT_SUBMITTED_ROLE)
+
 
 Actuals = dict[UUID, float | None]
 """Employee id -> actual (None: nothing to measure)."""
@@ -812,10 +822,20 @@ class PerformanceController(Controller):
             )
         )
 
-    async def _detail(self, session: AsyncSession, company: m.Business, employee: m.Employee, quarter: str) -> Review:
+    async def _detail(
+        self,
+        session: AsyncSession,
+        company: m.Business,
+        employee: m.Employee,
+        quarter: str,
+        *,
+        history: bool = True,
+        editor: bool = False,
+    ) -> Review:
         review = await self._review(session, company, employee, quarter)
         months = (await _quarter_kpis(session, company, [employee], quarter))[employee.id]
         summary = _summary(employee, quarter, review, months)
+        versions = await _versions(session, review) if review and history else []
         return Review(
             **{f: getattr(summary, f) for f in summary.__struct_fields__},
             competencies=list(COMPETENCIES),
@@ -825,6 +845,8 @@ class PerformanceController(Controller):
             reviewer=review.reviewer.name if review and review.reviewer else None,
             submitted_at=review.submitted_at if review else None,
             kpi_weight=KPI_WEIGHT,
+            history=versions,
+            can_edit_submitted=editor,
         )
 
     @get("/reviews/{employee_id:uuid}", operation_id="GetReview")
@@ -843,7 +865,14 @@ class PerformanceController(Controller):
             review = await self._review(db_session, company, employee, quarter)
             if own != employee_id or review is None or review.submitted_at is None:
                 raise NotFoundException(detail="Review not found")
-        return await self._detail(db_session, company, employee, quarter)
+        return await self._detail(
+            db_session,
+            company,
+            employee,
+            quarter,
+            history=own is None,
+            editor=own is None and can_edit_submitted(current_user, company),
+        )
 
     @put("/reviews/{employee_id:uuid}", operation_id="SaveReview", guards=[can_approve])
     async def save_review(
@@ -855,13 +884,23 @@ class PerformanceController(Controller):
         quarter: FromQuery[Quarter],
         data: JSONBody[ReviewInput],
     ) -> Review:
-        """Save a draft: competency ratings (1-5) and comments."""
+        """Save a draft: competency ratings (1-5) and comments.
+
+        Saving a submitted review edits it: the submitted version is kept in its history, the scores are worked out
+        again and the employee is told it was updated."""
         employee = await _employee(db_session, company, employee_id)
         if unknown := [c for c in data.ratings if c not in COMPETENCIES]:
             raise ApplicationClientError(f"Unknown competency: {', '.join(unknown)}")
         review = await self._review(db_session, company, employee, quarter)
         if review is not None and review.submitted_at is not None:
-            raise ApplicationClientError("This review is already submitted")
+            if not can_edit_submitted(current_user, company):
+                raise PermissionDeniedException(detail="Only Super Admin and Manager can edit a submitted review")
+            if missing := [c for c in COMPETENCIES if c not in data.ratings]:
+                raise ApplicationClientError(f"Rate every competency: {', '.join(missing)}")
+            await _keep_version(db_session, review)
+            review.ratings, review.comments = dict(data.ratings), (data.comments or "").strip() or None
+            await _submit(db_session, company, employee, quarter, review, current_user, edited=True)
+            return await self._detail(db_session, company, employee, quarter, editor=True)
         if review is None:
             review = m.PerformanceReview(
                 business_id=company.id, employee_id=employee.id, quarter_start=_quarter(quarter)[0]
@@ -870,7 +909,9 @@ class PerformanceController(Controller):
         review.ratings, review.comments = dict(data.ratings), (data.comments or "").strip() or None
         review.reviewer_id, review.reviewer = current_user.id, current_user
         await db_session.flush()
-        return await self._detail(db_session, company, employee, quarter)
+        return await self._detail(
+            db_session, company, employee, quarter, editor=can_edit_submitted(current_user, company)
+        )
 
     @post("/reviews/{employee_id:uuid}/submit", operation_id="SubmitReview", guards=[can_approve], status_code=200)
     async def submit_review(
@@ -881,7 +922,7 @@ class PerformanceController(Controller):
         employee_id: FromPath[UUID],
         quarter: FromQuery[Quarter],
     ) -> Review:
-        """Lock the review with its scores. The employee can then see it (and is notified)."""
+        """Submit the review with its scores. The employee can then see it (and is notified)."""
         employee = await _employee(db_session, company, employee_id)
         review = await self._review(db_session, company, employee, quarter)
         if review is None:
@@ -890,26 +931,85 @@ class PerformanceController(Controller):
             raise ApplicationClientError("This review is already submitted")
         if missing := [c for c in COMPETENCIES if c not in review.ratings]:
             raise ApplicationClientError(f"Rate every competency first: {', '.join(missing)}")
-        months = (await _quarter_kpis(db_session, company, [employee], quarter))[employee.id]
-        kpi = _average(months)
-        final = _final(kpi, _manager_rating(review.ratings))
-        review.kpi_score = None if kpi is None else Decimal(str(kpi))
-        review.final_score = None if final is None else Decimal(str(final))
-        review.reviewer_id, review.reviewer = current_user.id, current_user
-        review.submitted_at = datetime.now(UTC)
-        account = await db_session.get(m.User, employee.user_id) if employee.user_id else None
-        notify(
-            db_session,
-            business_id=company.id,
-            user=account,
-            actor=current_user,
-            kind="review_submitted",
-            title=f"Your {quarter.replace('-', ' ')} performance review is ready",
-            body=f"Final score {final:g}% ({band(final)})" if final is not None else None,
-            link="/hr/reviews",
+        await _submit(db_session, company, employee, quarter, review, current_user, edited=False)
+        return await self._detail(
+            db_session, company, employee, quarter, editor=can_edit_submitted(current_user, company)
         )
-        await db_session.flush()
-        return await self._detail(db_session, company, employee, quarter)
+
+
+async def _versions(session: AsyncSession, review: m.PerformanceReview) -> list[ReviewVersion]:
+    rows = await session.scalars(
+        select(m.PerformanceReviewVersion)
+        .where(m.PerformanceReviewVersion.review_id == review.id)
+        .order_by(m.PerformanceReviewVersion.version.desc())
+    )
+    out = []
+    for v in rows.unique():
+        final = float(v.final_score) if v.final_score is not None else None
+        out.append(
+            ReviewVersion(
+                version=v.version,
+                ratings=dict(v.ratings),
+                comments=v.comments,
+                kpi_score=float(v.kpi_score) if v.kpi_score is not None else None,
+                manager_rating=_manager_rating(v.ratings),
+                final_score=final,
+                band=band(final),
+                reviewer=v.reviewer.name if v.reviewer else None,
+                submitted_at=v.submitted_at,
+            )
+        )
+    return out
+
+
+async def _keep_version(session: AsyncSession, review: m.PerformanceReview) -> None:
+    """Copy the submitted review into its history before it is edited."""
+    count = await session.scalar(select(func.count()).where(m.PerformanceReviewVersion.review_id == review.id))
+    session.add(
+        m.PerformanceReviewVersion(
+            review_id=review.id,
+            version=(count or 0) + 1,
+            ratings=dict(review.ratings),
+            comments=review.comments,
+            kpi_score=review.kpi_score,
+            final_score=review.final_score,
+            reviewer_id=review.reviewer_id,
+            submitted_at=review.submitted_at,
+        )
+    )
+
+
+async def _submit(
+    session: AsyncSession,
+    company: m.Business,
+    employee: m.Employee,
+    quarter: str,
+    review: m.PerformanceReview,
+    reviewer: m.User,
+    *,
+    edited: bool,
+) -> None:
+    """Fix the scores, stamp the reviewer and time, and tell the employee (it is ready, or it was updated)."""
+    months = (await _quarter_kpis(session, company, [employee], quarter))[employee.id]
+    kpi = _average(months)
+    final = _final(kpi, _manager_rating(review.ratings))
+    review.kpi_score = None if kpi is None else Decimal(str(kpi))
+    review.final_score = None if final is None else Decimal(str(final))
+    review.reviewer_id, review.reviewer = reviewer.id, reviewer
+    review.submitted_at = datetime.now(UTC)
+    account = await session.get(m.User, employee.user_id) if employee.user_id else None
+    label = quarter.replace("-", " ")
+    notify(
+        session,
+        business_id=company.id,
+        user=account,
+        actor=reviewer,
+        kind="review_updated" if edited else "review_submitted",
+        title=f"Your {label} performance review was updated" if edited else f"Your {label} performance review is ready",
+        body=f"Final score {final:g}% ({band(final)})" if final is not None else None,
+        link="/hr/reviews",
+    )
+    await session.flush()
 
 
 __all__ = ["METRICS", "PerformanceController", "achievement", "band", "weighted"]

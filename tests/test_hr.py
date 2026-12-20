@@ -26,11 +26,20 @@ async def test_employees_and_salary_history(client: AsyncTestClient[Litestar]) -
     use_company(client, "PURE Education")
     first = await _employee(client, salary=500000, joinDate="2026-01-05")
     second = await _employee(client)
-    auto_id = rf"{EMPLOYEE_PREFIX}-[1-9]\d{{3}}"  # prefix + 4 random digits
+    auto_id = rf"{EMPLOYEE_PREFIX} - (\d{{3,}})"  # "PE - 001": the next number after the company's highest
     assert re.fullmatch(auto_id, first["employeeNo"]) and first["userId"] is None
-    assert re.fullmatch(auto_id, second["employeeNo"]) and second["employeeNo"] != first["employeeNo"]
+    first_no = int(re.fullmatch(auto_id, first["employeeNo"])[1])
+    assert second["employeeNo"] == f"PE - {first_no + 1:03d}"
     taken = await client.post("/api/hr/employees", json={"name": "Dup", "employeeNo": first["employeeNo"]})
     assert taken.status_code == 409
+    # Typed IDs are put in the format; anything else is refused.
+    typed = await _employee(client, employeeNo="pe-9001")
+    assert typed["employeeNo"] == "PE - 9001"
+    assert (await _employee(client))["employeeNo"] == "PE - 9002"
+    renamed = await client.patch(f"/api/hr/employees/{typed['id']}", json={"employeeNo": " 9003 "})
+    assert renamed.json()["employeeNo"] == "PE - 9003"
+    bad = await client.post("/api/hr/employees", json={"name": "Bad", "employeeNo": "EMP-12"})
+    assert bad.status_code == 400 and "PE - 001" in bad.json()["message"]
     assert (await client.get("/api/hr/departments")).status_code == 404  # departments were removed
 
     # The starting salary and each change are in Salary History; the employee's salary follows.
@@ -246,6 +255,9 @@ async def test_employees_see_only_their_own_records(client: AsyncTestClient[Lite
     assert mine["userId"] == me["id"] and mine["account"] == CONSULTANT[0]
     linked_twice = await client.patch(f"/api/hr/employees/{other['id']}", json={"userId": me["id"]})
     assert linked_twice.status_code == 409
+    # Linked accounts are still listed (with who has them), so every email shows in "Login Account".
+    listed = {a["email"]: a for a in (await client.get("/api/hr/employees/accounts")).json()}
+    assert (listed[CONSULTANT[0]]["employeeId"], listed[CONSULTANT[0]]["employee"]) == (mine["id"], mine["name"])
     await client.post("/api/hr/payroll/run", json={"month": "2026-03"})
     unpaid = next(t["id"] for t in (await client.get("/api/hr/leaves/types")).json() if t["name"] == "Unpaid Leave")
     for employee in (mine, other):

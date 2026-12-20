@@ -99,6 +99,8 @@ class EmployeeAccount(CamelizedBaseStruct):
     email: str
     employee_id: UUID | None
     """The employee already linked to this account, if any."""
+    employee: str | None = None
+    """That employee's name."""
 
 
 class EmployeeLogin(CamelizedBaseStruct):
@@ -587,6 +589,20 @@ class ReviewSummary(CamelizedBaseStruct):
     band: str | None
 
 
+class ReviewVersion(CamelizedBaseStruct):
+    """An earlier submitted state of a review, kept when it was edited."""
+
+    version: int
+    ratings: dict[str, int]
+    comments: str | None
+    kpi_score: float | None
+    manager_rating: float | None
+    final_score: float | None
+    band: str | None
+    reviewer: str | None
+    submitted_at: dt.datetime
+
+
 class Review(ReviewSummary):
     competencies: list[str]
     ratings: dict[str, int]
@@ -596,6 +612,10 @@ class Review(ReviewSummary):
     submitted_at: dt.datetime | None
     kpi_weight: int
     """Share of the KPI score in the final score (percent); the rest is the manager's rating."""
+    history: list[ReviewVersion] = []
+    """Earlier submitted versions, newest first (HR only)."""
+    can_edit_submitted: bool = False
+    """The viewer may edit it once submitted (Super Admin and Manager roles)."""
 
 
 class ScoreSeries(CamelizedBaseStruct):

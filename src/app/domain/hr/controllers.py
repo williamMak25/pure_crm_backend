@@ -11,6 +11,7 @@ call `_viewer` for that instead of using a permission guard.
 from __future__ import annotations
 
 import calendar
+import re
 import secrets
 from collections import Counter, defaultdict
 from datetime import UTC, date, datetime, time, timedelta
@@ -104,7 +105,13 @@ def _employee_search(text: str | None) -> list[Any]:
     if not text:
         return []
     like = _like(text)
-    return [or_(m.Employee.name.ilike(like, escape="\\"), m.Employee.employee_no.ilike(like, escape="\\"))]
+    return [
+        or_(
+            m.Employee.name.ilike(like, escape="\\"),
+            m.Employee.employee_no.ilike(like, escape="\\"),
+            m.Employee.email.ilike(like, escape="\\"),
+        )
+    ]
 
 
 async def _page(session: AsyncSession, statement: Any, query: ListQuery, *order: Any) -> tuple[list[Any], int]:
@@ -191,20 +198,36 @@ def _days(start: date, end: date) -> int:
     return (end - start).days + 1
 
 
-EMPLOYEE_PREFIX = "PEM"
-"""Start of an auto-made Employee ID ("PURE Education eMployee"), then a dash and 4 random digits."""
+EMPLOYEE_PREFIX = "PE"
+"""Employee IDs look like "PE - 001": the prefix, a spaced dash and a number of at least 3 digits."""
+EMPLOYEE_NO = re.compile(rf"^(?:{EMPLOYEE_PREFIX})?\s*-?\s*(\d{{1,6}})$", re.IGNORECASE)
+
+
+def _format_employee_no(number: int) -> str:
+    return f"{EMPLOYEE_PREFIX} - {number:03d}"
+
+
+def employee_number(text: str) -> int | None:
+    """The number in a typed Employee ID ("PE - 007", "pe-7", "PE007" or just "7"), or None if it isn't one."""
+    match = EMPLOYEE_NO.match(text.strip())
+    return int(match.group(1)) if match and int(match.group(1)) > 0 else None
+
+
+def _employee_no(text: str) -> str:
+    """A typed Employee ID in the house format, e.g. "7" -> "PE - 007"."""
+    number = employee_number(text)
+    if number is None:
+        raise ApplicationClientError(f"Use the Employee ID format {_format_employee_no(1)} (or type just the number)")
+    return _format_employee_no(number)
 
 
 async def _next_employee_no(session: AsyncSession, company: m.Business) -> str:
-    """A random, unused prefix plus 4 digits (e.g. PEM-4821) for a new employee whose ID is left blank."""
-    taken = {
-        no.upper()
+    """The number after the company's highest, for a new employee whose ID is left blank."""
+    numbers = [
+        employee_number(no)
         for no in await session.scalars(select(m.Employee.employee_no).where(m.Employee.business_id == company.id))
-    }
-    free = [n for n in range(1000, 10000) if f"{EMPLOYEE_PREFIX}-{n}" not in taken]
-    if not free:
-        raise ApplicationClientError("Every 4-digit Employee ID is in use. Enter an Employee ID yourself.")
-    return f"{EMPLOYEE_PREFIX}-{secrets.choice(free)}"
+    ]
+    return _format_employee_no(max((n for n in numbers if n), default=0) + 1)
 
 
 async def _login_role(session: AsyncSession, user: m.User, company: m.Business, role_id: UUID | None) -> m.Role:
@@ -298,19 +321,22 @@ class EmployeeController(Controller):
         company: NamedDependency[m.Business],
     ) -> list[EmployeeAccount]:
         """Company members who can sign in, for an employee's "Login Account" (with whom each is linked to)."""
-        linked = dict(
-            (
-                await db_session.execute(
-                    select(m.Employee.user_id, m.Employee.id).where(
-                        m.Employee.business_id == company.id, m.Employee.user_id.is_not(None)
-                    )
+        linked = {
+            user_id: (employee_id, name)
+            for user_id, employee_id, name in await db_session.execute(
+                select(m.Employee.user_id, m.Employee.id, m.Employee.name).where(
+                    m.Employee.business_id == company.id, m.Employee.user_id.is_not(None)
                 )
             )
-            .tuples()
-            .all()
-        )
+        }
         return [
-            EmployeeAccount(id=u.id, name=u.name, email=u.email, employee_id=linked.get(u.id))
+            EmployeeAccount(
+                id=u.id,
+                name=u.name,
+                email=u.email,
+                employee_id=linked[u.id][0] if u.id in linked else None,
+                employee=linked[u.id][1] if u.id in linked else None,
+            )
             for u in await company_members(db_session, company.id)
             if not has_placeholder_email(u)
         ]
@@ -324,7 +350,8 @@ class EmployeeController(Controller):
         data: JSONBody[EmployeeCreate],
     ) -> Employee:
         """The starting salary is the first Salary History entry."""
-        number = (data.employee_no or "").strip() or await _next_employee_no(db_session, company)
+        typed = (data.employee_no or "").strip()
+        number = _employee_no(typed) if typed else await _next_employee_no(db_session, company)
         await _check_employee_no(db_session, company, number)
         account = await _account(db_session, company, data.user_id)
         if account is None and data.email:
@@ -389,7 +416,7 @@ class EmployeeController(Controller):
         employee = await _employee(db_session, company, employee_id)
         changes = data.to_dict()
         if "employee_no" in changes:
-            changes["employee_no"] = changes["employee_no"].strip()
+            changes["employee_no"] = _employee_no(changes["employee_no"])
             await _check_employee_no(db_session, company, changes["employee_no"], employee.id)
         if "user_id" in changes:
             employee.user = await _account(db_session, company, changes.pop("user_id"), employee.id)

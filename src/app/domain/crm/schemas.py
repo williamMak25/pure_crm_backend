@@ -32,6 +32,13 @@ SocialLink = Annotated[
 
 
 # ---------- Contacts ----------
+class ContactPipeline(CamelizedBaseStruct):
+    """The contact's pipeline card (the newest, if there are several)."""
+
+    deal_id: UUID
+    stage: str
+
+
 class Contact(CamelizedBaseStruct):
     id: UUID
     name: str
@@ -45,10 +52,13 @@ class Contact(CamelizedBaseStruct):
     follow_up_date: dt.date | None
     status: m.ContactStatus
     notes: str | None
+    pipeline: ContactPipeline | None = None
+    """Set when the contact is on the pipeline: the Contact List and the card share this one record."""
 
     @classmethod
-    def from_model(cls, c: m.Contact) -> Contact:
+    def from_model(cls, c: m.Contact, pipeline: ContactPipeline | None = None) -> Contact:
         return cls(
+            pipeline=pipeline,
             id=c.id,
             name=c.name,
             company=c.company_name,
@@ -85,6 +95,77 @@ class ContactUpdate(CamelizedBaseStruct, omit_defaults=True):
     follow_up_date: dt.date | None | msgspec.UnsetType = msgspec.UNSET
     status: m.ContactStatus | msgspec.UnsetType = msgspec.UNSET
     notes: str | None | msgspec.UnsetType = msgspec.UNSET
+
+
+RELATIONS = ("Father", "Mother", "Guardian", "Sibling", "Spouse", "Other")
+"""How a parent / emergency contact is related to the student."""
+Relation = Annotated[str, msgspec.Meta(min_length=1, max_length=30)]
+
+
+class ContactPersonData(CamelizedBaseStruct):
+    """A parent, guardian or emergency contact."""
+
+    name: Name
+    relationship: Relation
+    phone: Phone | None = None
+    email: Email | None = None
+    is_emergency: bool = False
+
+
+class ContactProfile(CamelizedBaseStruct):
+    """Student details and parent / emergency contacts, the same on the Contact List and the pipeline card."""
+
+    id: UUID
+    name: str
+    email: str | None
+    phone: str | None
+    date_of_birth: dt.date | None
+    gender: str | None
+    nationality: str | None
+    passport_no: str | None
+    address: str | None
+    education: str | None
+    notes: str | None
+    people: list[ContactPersonData]
+    pipeline: ContactPipeline | None
+
+    @classmethod
+    def from_model(
+        cls, c: m.Contact, people: list[m.ContactPerson], pipeline: ContactPipeline | None
+    ) -> ContactProfile:
+        return cls(
+            id=c.id,
+            name=c.name,
+            email=c.email,
+            phone=c.phone,
+            date_of_birth=c.date_of_birth,
+            gender=c.gender,
+            nationality=c.nationality,
+            passport_no=c.passport_no,
+            address=c.address,
+            education=c.education,
+            notes=c.notes,
+            people=[
+                ContactPersonData(
+                    name=p.name, relationship=p.relation, phone=p.phone, email=p.email, is_emergency=p.is_emergency
+                )
+                for p in people
+            ],
+            pipeline=pipeline,
+        )
+
+
+class ContactProfileUpdate(CamelizedBaseStruct):
+    """Replaces the student details and the whole list of parent / emergency contacts."""
+
+    date_of_birth: dt.date | None = None
+    gender: Annotated[str, msgspec.Meta(max_length=20)] | None = None
+    nationality: Annotated[str, msgspec.Meta(max_length=100)] | None = None
+    passport_no: Annotated[str, msgspec.Meta(max_length=50)] | None = None
+    address: Annotated[str, msgspec.Meta(max_length=1000)] | None = None
+    education: Annotated[str, msgspec.Meta(max_length=200)] | None = None
+    notes: Annotated[str, msgspec.Meta(max_length=5000)] | None = None
+    people: Annotated[list[ContactPersonData], msgspec.Meta(max_length=20)] = []
 
 
 # ---------- Leads ----------

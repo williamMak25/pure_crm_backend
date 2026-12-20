@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from app.domain.hr.performance import achievement, band
-from tests.conftest import ADMIN, SALES, use_company
+from tests.conftest import ADMIN, MANAGER, SALES, use_company
 from tests.test_auth import login
 from tests.test_crm import unique
 from tests.test_crm_pipeline_features import today
@@ -140,7 +140,7 @@ async def test_kpis_scorecards_and_reviews(client: AsyncTestClient[Litestar]) ->
     assert submitted["status"] == "Submitted" and kpi is not None
     assert submitted["finalScore"] == round(0.7 * kpi + 0.3 * 80, 1)
     again = await client.put(review_url, params={"quarter": quarter}, json={"ratings": ratings})
-    assert again.status_code == 400
+    assert again.status_code == 400  # an edit must still rate every competency
 
     # The employee sees their own scorecard and submitted review, and is notified; not anyone else's.
     await login(client, SALES)
@@ -155,3 +155,46 @@ async def test_kpis_scorecards_and_reviews(client: AsyncTestClient[Litestar]) ->
     assert own_review["finalScore"] == submitted["finalScore"] and own_review["comments"] == "Good"
     notes = (await client.get("/api/notifications")).json()["items"]
     assert any(n["title"].endswith("performance review is ready") for n in notes)
+    assert own_review["history"] == []
+
+    # HR edits the submitted review: the earlier version is kept, the scores are worked out again.
+    await login(client, ADMIN)
+    use_company(client, "PURE Education")
+    all_fives = dict.fromkeys([*ratings, "Initiative"], 5)
+    edited = await client.put(review_url, params={"quarter": quarter}, json={"ratings": all_fives, "comments": "Great"})
+    assert edited.status_code == 200, edited.text
+    edited = edited.json()
+    assert edited["status"] == "Submitted" and edited["managerRating"] == 100 and edited["comments"] == "Great"
+    assert edited["finalScore"] == round(0.7 * kpi + 0.3 * 100, 1)
+    [first] = edited["history"]
+    assert (first["version"], first["finalScore"], first["comments"]) == (1, submitted["finalScore"], "Good")
+    assert first["managerRating"] == 80 and first["reviewer"] == "Test Admin"
+    twice = (
+        await client.put(review_url, params={"quarter": quarter}, json={"ratings": {**all_fives, "Teamwork": 3}})
+    ).json()
+    assert [v["version"] for v in twice["history"]] == [2, 1] and twice["history"][0]["comments"] == "Great"
+    assert twice["canEditSubmitted"] is True
+
+    # Only Super Admin and Manager may edit a submitted review; the HR role (also an approver) may not.
+    from app.cli.commands import _create_user
+    from app.config import alchemy
+
+    hr_user = (f"{unique('hrrole').replace(' ', '.').lower()}@test.local", "HrRole123!")
+    async with alchemy.get_session() as session:
+        await _create_user(session, hr_user[0], "Test HR", hr_user[1], "HR", ("pure-education",))
+        await session.commit()
+    await login(client, hr_user)
+    use_company(client, "PURE Education")
+    assert (await client.get(review_url, params={"quarter": quarter})).json()["canEditSubmitted"] is False
+    refused = await client.put(review_url, params={"quarter": quarter}, json={"ratings": all_fives})
+    assert refused.status_code == 403
+    await login(client, MANAGER)
+    use_company(client, "PURE Education")
+    by_manager = await client.put(review_url, params={"quarter": quarter}, json={"ratings": all_fives})
+    assert by_manager.status_code == 200 and by_manager.json()["canEditSubmitted"] is True
+
+    await login(client, SALES)
+    use_company(client, "PURE Education")
+    notes = (await client.get("/api/notifications")).json()["items"]
+    assert any(n["title"].endswith("performance review was updated") for n in notes)
+    assert (await client.get(review_url, params={"quarter": quarter})).json()["history"] == []  # HR only

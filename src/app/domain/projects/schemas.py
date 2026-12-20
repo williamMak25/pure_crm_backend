@@ -15,6 +15,8 @@ from app.lib.schema import CamelizedBaseStruct
 Title = Annotated[str, msgspec.Meta(min_length=1, max_length=200)]
 CardTitle = Annotated[str, msgspec.Meta(min_length=1, max_length=300)]
 Label = Annotated[str, msgspec.Meta(min_length=1, max_length=50)]
+BoardColor = Literal["green", "yellow", "orange", "red", "purple", "blue", "sky", "pink"]
+"""A board's colour: the same palette as card labels."""
 Url = Annotated[str, msgspec.Meta(max_length=500)]
 
 
@@ -29,6 +31,7 @@ class Board(CamelizedBaseStruct):
     status: m.BoardStatus
     task_count: int
     due_date: dt.date | None
+    color: str | None = None
     can_edit: bool = False
     """Rename the board, add lists and cards, edit cards. False for Viewers ("Board Detail (For Employee)")."""
     can_manage: bool = False
@@ -50,10 +53,12 @@ class BoardCreate(CamelizedBaseStruct):
     """New board in the selected project."""
 
     title: Title
+    color: BoardColor | None = None
 
 
 class BoardUpdate(CamelizedBaseStruct, omit_defaults=True):
     title: Title | msgspec.UnsetType = msgspec.UNSET
+    color: BoardColor | None | msgspec.UnsetType = msgspec.UNSET
 
 
 class BoardMember(UserSummary, kw_only=True):
@@ -61,6 +66,13 @@ class BoardMember(UserSummary, kw_only=True):
     """The board_member row, for changing access or removing the member."""
     access: m.BoardAccess
     label: str
+
+
+class LabelChange(CamelizedBaseStruct):
+    """Change a label (its colour and/or text) on every card of the board that has it."""
+
+    label: Label
+    to: Label
 
 
 class MemberAdd(CamelizedBaseStruct):
@@ -141,6 +153,14 @@ class ChecklistItem(CamelizedBaseStruct):
     done: bool
 
 
+class Checklist(CamelizedBaseStruct):
+    """One of the card's checklists, with its items."""
+
+    id: UUID
+    title: str
+    items: list[ChecklistItem]
+
+
 class TaskDetail(Task):
     """The open card ("Component 2" in Figma)."""
 
@@ -148,6 +168,8 @@ class TaskDetail(Task):
     list_title: str
     description: str | None
     checklist: list[ChecklistItem]
+    """Every item of every checklist, in one list (older clients)."""
+    checklists: list[Checklist]
     can_edit: bool
     archived: bool = False
     """Hidden from the board; restore it from the board's "Archived cards"."""
@@ -161,6 +183,16 @@ class TaskDetail(Task):
             list_title=list_title,
             description=t.description,
             checklist=[ChecklistItem(id=c.id, text=c.text, done=c.done) for c in t.checklist],
+            checklists=[
+                Checklist(
+                    id=cl.id,
+                    title=cl.title,
+                    items=[
+                        ChecklistItem(id=c.id, text=c.text, done=c.done) for c in t.checklist if c.checklist_id == cl.id
+                    ],
+                )
+                for cl in t.checklists
+            ],
             can_edit=can_edit,
             archived=t.archived_at is not None,
         )
@@ -198,6 +230,14 @@ class TaskMove(CamelizedBaseStruct):
 
 class ChecklistCreate(CamelizedBaseStruct):
     text: Annotated[str, msgspec.Meta(min_length=1, max_length=500)]
+    checklist_id: UUID | None = None
+    """Which checklist; without it, the card's first (made if the card has none)."""
+
+
+class ChecklistTitle(CamelizedBaseStruct):
+    """A new checklist on a card, or a checklist's new name."""
+
+    title: Annotated[str, msgspec.Meta(min_length=1, max_length=200)]
 
 
 class ChecklistUpdate(CamelizedBaseStruct, omit_defaults=True):

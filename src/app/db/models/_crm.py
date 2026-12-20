@@ -89,12 +89,36 @@ class Contact(BusinessScopedMixin, UUIDv7AuditBase):
     )
     """The student's 1st, 2nd and 3rd priority universities, shared by the lead and its pipeline card.
     The card's own `university` is the one finally selected."""
+    # Student details ("extra data"), shared by the Contact List and the pipeline card. `notes` is "Other notes".
+    date_of_birth: Mapped[date | None] = mapped_column(Date, default=None)
+    gender: Mapped[str | None] = mapped_column(String(20), default=None)
+    nationality: Mapped[str | None] = mapped_column(String(100), default=None)
+    passport_no: Mapped[str | None] = mapped_column(String(50), default=None)
+    address: Mapped[str | None] = mapped_column(Text, default=None)
+    education: Mapped[str | None] = mapped_column(String(200), default=None)
+    """Current education or school."""
 
     owner: Mapped[User | None] = relationship(lazy="joined", foreign_keys=[owner_id])
     salesperson: Mapped[User | None] = relationship(lazy="joined", foreign_keys=[salesperson_id])
     first_university: Mapped[University | None] = relationship(lazy="joined", foreign_keys=[first_university_id])
     second_university: Mapped[University | None] = relationship(lazy="joined", foreign_keys=[second_university_id])
     third_university: Mapped[University | None] = relationship(lazy="joined", foreign_keys=[third_university_id])
+
+
+class ContactPerson(UUIDv7AuditBase):
+    """A parent, guardian or emergency contact of a student (contact), listed in `position` order."""
+
+    __tablename__ = "contact_person"
+
+    contact_id: Mapped[UUID] = mapped_column(ForeignKey("contact.id", ondelete="CASCADE"), index=True)
+    name: Mapped[str] = mapped_column(String(200))
+    relation: Mapped[str] = mapped_column(String(30))
+    """Father, Mother, Guardian, Sibling, Spouse or Other."""
+    phone: Mapped[str | None] = mapped_column(String(50), default=None)
+    email: Mapped[str | None] = mapped_column(CITEXT, default=None)
+    is_emergency: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    """Call this person in an emergency."""
+    position: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
 
 
 class PipelineStage(BusinessScopedMixin, UUIDv7AuditBase):

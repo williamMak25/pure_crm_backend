@@ -6,7 +6,7 @@ import logging
 import re
 from datetime import UTC, datetime
 from typing import Annotated, Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from litestar import Controller, Response, delete, get, patch, post
 from litestar.background_tasks import BackgroundTask
@@ -15,6 +15,7 @@ from litestar.exceptions import NotFoundException
 from litestar.params import FromPath, JSONBody, QueryParameter
 from litestar.status_codes import HTTP_204_NO_CONTENT
 from sqlalchemy import and_, case, exists, func, or_, select, update
+from sqlalchemy import delete as sa_delete
 
 from app.db import models as m
 from app.domain.accounts.guards import requires_company_super_admin, requires_permission
@@ -29,11 +30,14 @@ from app.domain.projects.schemas import (
     BoardDetail,
     BoardMember,
     BoardUpdate,
+    Checklist,
     ChecklistCreate,
     ChecklistItem,
+    ChecklistTitle,
     ChecklistUpdate,
     Comment,
     CommentCreate,
+    LabelChange,
     ListCreate,
     ListUpdate,
     MemberAdd,
@@ -64,6 +68,8 @@ from app.lib.schema import Paginated
 from app.lib.settings import get_settings
 
 logger = logging.getLogger(__name__)
+DEFAULT_CHECKLIST = "Checklist"
+"""Title of the checklist made when an item is added to a card without one."""
 can_read = requires_permission(m.AppModule.PROJECTS, m.PermissionAction.READ)
 can_create = requires_permission(m.AppModule.PROJECTS, m.PermissionAction.CREATE)
 can_update = requires_permission(m.AppModule.PROJECTS, m.PermissionAction.UPDATE)
@@ -185,7 +191,7 @@ class ProjectController(Controller):
         """New board in the selected project, with the default lists. The creator becomes its admin."""
         session = boards_service.repository.session
         business = project
-        board = m.Board(business_id=business.id, title=data.title, created_by=current_user.id)
+        board = m.Board(business_id=business.id, title=data.title, color=data.color, created_by=current_user.id)
         board.business = business
         board = await boards_service.create(board)
         member = m.BoardMember(board_id=board.id, user_id=current_user.id, access=m.BoardAccess.ADMIN)
@@ -216,7 +222,7 @@ class ProjectController(Controller):
         board_id: FromPath[UUID],
         data: JSONBody[BoardUpdate],
     ) -> BoardDetail:
-        """Rename (editors)."""
+        """Rename or recolour (editors)."""
         access = await load_access(boards_service, current_user, board_id, company)
         changes = data.to_dict()
         require(access.can_edit, READ_ONLY)
@@ -236,6 +242,26 @@ class ProjectController(Controller):
         access = await load_access(boards_service, current_user, board_id, company)
         require(access.can_manage, MANAGE_ONLY)
         await boards_service.delete(access.board.id)
+
+    @post("/boards/{board_id:uuid}/labels", operation_id="ChangeBoardLabel", guards=[can_update], status_code=200)
+    async def change_label(
+        self,
+        boards_service: NamedDependency[BoardService],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        board_id: FromPath[UUID],
+        data: JSONBody[LabelChange],
+    ) -> int:
+        """Swap a label for another on every card of the board (archived ones too). Returns how many cards changed."""
+        access = await load_access(boards_service, current_user, board_id, company)
+        require(access.can_edit, READ_ONLY)
+        old, new = data.label.strip(), data.to.strip()
+        session = boards_service.repository.session
+        tasks = list(await session.scalars(select(m.Task).where(m.Task.board_id == board_id, m.Task.labels.any(old))))
+        for task in tasks:
+            task.labels = list(dict.fromkeys(new if label == old else label for label in task.labels))
+        await session.flush()
+        return len(tasks)
 
     # ---------- members ----------
     @post("/boards/{board_id:uuid}/members", operation_id="AddBoardMember", guards=[can_update])
@@ -386,7 +412,7 @@ class ProjectController(Controller):
             title=data.title,
             position=await _bottom(tasks_service, task_list.id),
         )
-        task.members, task.checklist = [], []
+        task.members, task.checklist, task.checklists = [], [], []
         return Task.from_model(await tasks_service.create(task))
 
     @get("/tasks/{task_id:uuid}", operation_id="GetTask", guards=[can_read])
@@ -503,7 +529,15 @@ class ProjectController(Controller):
             position=task.position + 1,
         )
         copy.members = list(task.members)
-        copy.checklist = [m.ChecklistItem(text=c.text, done=c.done, position=c.position) for c in task.checklist]
+        copy.checklists, copy.checklist = [], []
+        for old in task.checklists:
+            new = m.TaskChecklist(id=uuid4(), title=old.title, position=old.position)
+            copy.checklists.append(new)
+            copy.checklist += [
+                m.ChecklistItem(checklist_id=new.id, text=c.text, done=c.done, position=c.position)
+                for c in task.checklist
+                if c.checklist_id == old.id
+            ]
         return Task.from_model(await tasks_service.create(copy))
 
     @post(
@@ -606,10 +640,68 @@ class ProjectController(Controller):
     ) -> ChecklistItem:
         task, access = await _visible_task(boards_service, tasks_service, current_user, company, task_id)
         require(access.can_edit, READ_ONLY)
-        item = m.ChecklistItem(task_id=task.id, text=data.text, position=len(task.checklist))
+        if data.checklist_id:
+            checklist = next((c for c in task.checklists if c.id == data.checklist_id), None)
+            if checklist is None:
+                raise NotFoundException(detail="Checklist not found on this card")
+        elif task.checklists:
+            checklist = task.checklists[0]
+        else:
+            checklist = m.TaskChecklist(id=uuid4(), title=DEFAULT_CHECKLIST, position=0)
+            task.checklists.append(checklist)
+        position = sum(1 for c in task.checklist if c.checklist_id == checklist.id)
+        item = m.ChecklistItem(task_id=task.id, checklist_id=checklist.id, text=data.text, position=position)
         task.checklist.append(item)
         await tasks_service.update(task)
         return ChecklistItem(id=item.id, text=item.text, done=item.done)
+
+    @post("/tasks/{task_id:uuid}/checklists", operation_id="AddChecklist", guards=[can_update])
+    async def add_checklist(
+        self,
+        boards_service: NamedDependency[BoardService],
+        tasks_service: NamedDependency[TaskService],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        task_id: FromPath[UUID],
+        data: JSONBody[ChecklistTitle],
+    ) -> Checklist:
+        """Another checklist on the card (a card can have several)."""
+        task, access = await _visible_task(boards_service, tasks_service, current_user, company, task_id)
+        require(access.can_edit, READ_ONLY)
+        position = max((c.position for c in task.checklists), default=-1) + 1
+        checklist = m.TaskChecklist(id=uuid4(), title=data.title.strip(), position=position)
+        task.checklists.append(checklist)
+        await tasks_service.update(task)
+        return Checklist(id=checklist.id, title=checklist.title, items=[])
+
+    @patch("/checklists/{checklist_id:uuid}", operation_id="RenameChecklist", guards=[can_update])
+    async def rename_checklist(
+        self,
+        boards_service: NamedDependency[BoardService],
+        tasks_service: NamedDependency[TaskService],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        checklist_id: FromPath[UUID],
+        data: JSONBody[ChecklistTitle],
+    ) -> None:
+        checklist = await _editable_checklist(boards_service, tasks_service, current_user, company, checklist_id)
+        checklist.title = data.title.strip()
+        await tasks_service.repository.session.flush()
+
+    @delete("/checklists/{checklist_id:uuid}", operation_id="DeleteChecklist", guards=[can_update])
+    async def delete_checklist(
+        self,
+        boards_service: NamedDependency[BoardService],
+        tasks_service: NamedDependency[TaskService],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        checklist_id: FromPath[UUID],
+    ) -> None:
+        """Deletes the checklist with its items."""
+        checklist = await _editable_checklist(boards_service, tasks_service, current_user, company, checklist_id)
+        session = tasks_service.repository.session
+        await session.execute(sa_delete(m.ChecklistItem).where(m.ChecklistItem.checklist_id == checklist.id))
+        await session.delete(checklist)
 
     @patch("/checklist-items/{item_id:uuid}", operation_id="UpdateChecklistItem", guards=[can_update])
     async def update_checklist_item(
@@ -740,6 +832,7 @@ def _board(
         status=status,
         task_count=task_count,
         due_date=due,
+        color=board.color,
         can_edit=access.can_edit if access else False,
         can_manage=access.can_manage if access else False,
     )
@@ -889,6 +982,17 @@ async def _visible_task(
     if task is None:
         raise NotFoundException(detail="Card not found")
     return task, await load_access(boards, user, task.board_id, company)
+
+
+async def _editable_checklist(
+    boards: BoardService, tasks: TaskService, user: m.User, company: m.Business, checklist_id: UUID
+) -> m.TaskChecklist:
+    checklist = await tasks.repository.session.get(m.TaskChecklist, checklist_id)
+    if checklist is None:
+        raise NotFoundException(detail="Checklist not found")
+    _, access = await _visible_task(boards, tasks, user, company, checklist.task_id)
+    require(access.can_edit, READ_ONLY)
+    return checklist
 
 
 async def _editable_item(

@@ -10,7 +10,7 @@ from typing import Annotated, Any
 from uuid import UUID
 
 from advanced_alchemy.filters import LimitOffset, OrderBy
-from litestar import Controller, Request, delete, get, patch, post
+from litestar import Controller, Request, delete, get, patch, post, put
 from litestar.datastructures import UploadFile
 from litestar.di import NamedDependency, Provide
 from litestar.enums import RequestEncodingType
@@ -37,11 +37,15 @@ from app.domain.crm.filters import (
 )
 from app.domain.crm.schemas import (
     LEAD_INPUT_STATUSES,
+    RELATIONS,
     Consultant,
     ConsultantCreate,
     ConsultantUpdate,
     Contact,
     ContactCreate,
+    ContactPipeline,
+    ContactProfile,
+    ContactProfileUpdate,
     ContactUpdate,
     CrmPerson,
     Deal,
@@ -135,6 +139,26 @@ def page_of[T](items: list[T], total: int, query: ListQuery) -> Paginated[T]:
     return Paginated(items=items, total=total, page=query.page, page_size=query.page_size)
 
 
+def _has_card() -> Any:
+    return exists().where(m.Deal.contact_id == m.Contact.id)
+
+
+def in_contact_list() -> Any:
+    """Students, plus every lead that is on the pipeline: the card and the Contact List share that record."""
+    return or_(m.Contact.kind == m.ContactKind.STUDENT, _has_card())
+
+
+async def _pipelines(session: Any, contact_ids: list[UUID]) -> dict[UUID, ContactPipeline]:
+    """Each contact's newest pipeline card."""
+    rows = await session.execute(
+        select(m.Deal.contact_id, m.Deal.id, m.PipelineStage.name)
+        .join(m.PipelineStage, m.PipelineStage.id == m.Deal.stage_id)
+        .where(m.Deal.contact_id.in_(contact_ids))
+        .order_by(m.Deal.created_at)
+    )
+    return {contact_id: ContactPipeline(deal_id=deal_id, stage=stage) for contact_id, deal_id, stage in rows}
+
+
 class ContactController(Controller):
     path = "/crm/contacts"
     tags = ["CRM"]
@@ -148,16 +172,18 @@ class ContactController(Controller):
         company: NamedDependency[m.Business],
         list_query: NamedDependency[ListQuery],
     ) -> Paginated[Contact]:
-        """Students (Contact List). Leads are under /crm/leads. Filter with `status` and `search`."""
+        """The Contact List: students and everyone on the pipeline (leads not yet converted are under /crm/leads).
+        Filter with `status` and `search`."""
         items, total = await list_scoped(
             contacts_service,
             company,
             list_query,
-            search=[m.Contact.name, m.Contact.company_name, m.Contact.email],
+            search=[m.Contact.name, m.Contact.company_name, m.Contact.email, m.Contact.phone],
             status_enum=m.ContactStatus,
-            where=[m.Contact.kind == m.ContactKind.STUDENT],
+            where=[in_contact_list()],
         )
-        return page_of([Contact.from_model(c) for c in items], total, list_query)
+        cards = await _pipelines(contacts_service.repository.session, [c.id for c in items])
+        return page_of([Contact.from_model(c, cards.get(c.id)) for c in items], total, list_query)
 
     @post(operation_id="CreateContact", guards=[can_create])
     async def create_contact(
@@ -192,9 +218,9 @@ class ContactController(Controller):
         company: NamedDependency[m.Business],
         contact_id: FromPath[UUID],
     ) -> Contact:
-        return Contact.from_model(
-            await get_scoped(contacts_service, company, contact_id, m.Contact.kind == m.ContactKind.STUDENT)
-        )
+        contact = await get_scoped(contacts_service, company, contact_id, in_contact_list())
+        cards = await _pipelines(contacts_service.repository.session, [contact.id])
+        return Contact.from_model(contact, cards.get(contact.id))
 
     @patch("/{contact_id:uuid}", operation_id="UpdateContact", guards=[can_update])
     async def update_contact(
@@ -205,9 +231,11 @@ class ContactController(Controller):
         contact_id: FromPath[UUID],
         data: JSONBody[ContactUpdate],
     ) -> Contact:
-        contact = await get_scoped(contacts_service, company, contact_id, m.Contact.kind == m.ContactKind.STUDENT)
+        contact = await get_scoped(contacts_service, company, contact_id, in_contact_list())
         await apply_changes(contact, data.to_dict(), contacts_service, {"company": "company_name"})
-        return Contact.from_model(await contacts_service.update(contact))
+        contact = await contacts_service.update(contact)
+        cards = await _pipelines(contacts_service.repository.session, [contact.id])
+        return Contact.from_model(contact, cards.get(contact.id))
 
     @delete("/{contact_id:uuid}", operation_id="DeleteContact", guards=[can_delete])
     async def delete_contact(
@@ -217,8 +245,63 @@ class ContactController(Controller):
         company: NamedDependency[m.Business],
         contact_id: FromPath[UUID],
     ) -> None:
-        contact = await get_scoped(contacts_service, company, contact_id, m.Contact.kind == m.ContactKind.STUDENT)
+        contact = await get_scoped(contacts_service, company, contact_id, in_contact_list())
+        if await contacts_service.repository.session.scalar(select(exists().where(m.Deal.contact_id == contact.id))):
+            raise ApplicationClientError(f"{contact.name} is on the pipeline. Delete their pipeline card first.")
         await contacts_service.delete(contact.id)
+
+    @get("/{contact_id:uuid}/profile", operation_id="GetContactProfile", guards=[can_read])
+    async def get_profile(
+        self,
+        contacts_service: NamedDependency[ContactService],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        contact_id: FromPath[UUID],
+    ) -> ContactProfile:
+        """Student details and parent / emergency contacts (any contact: student, lead or pipeline card)."""
+        contact = await get_scoped(contacts_service, company, contact_id)
+        return await _profile(contacts_service.repository.session, contact)
+
+    @put("/{contact_id:uuid}/profile", operation_id="SaveContactProfile", guards=[can_update])
+    async def save_profile(
+        self,
+        contacts_service: NamedDependency[ContactService],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        contact_id: FromPath[UUID],
+        data: JSONBody[ContactProfileUpdate],
+    ) -> ContactProfile:
+        session = contacts_service.repository.session
+        contact = await get_scoped(contacts_service, company, contact_id)
+        if unknown := sorted({p.relationship for p in data.people} - set(RELATIONS)):
+            raise ApplicationClientError(f"Unknown relationship: {', '.join(unknown)}. Use {', '.join(RELATIONS)}")
+        for field in ("date_of_birth", "gender", "nationality", "passport_no", "address", "education", "notes"):
+            value = getattr(data, field)
+            setattr(contact, field, value.strip() or None if isinstance(value, str) else value)
+        for old in await session.scalars(select(m.ContactPerson).where(m.ContactPerson.contact_id == contact.id)):
+            await session.delete(old)
+        session.add_all(
+            m.ContactPerson(
+                contact_id=contact.id,
+                name=p.name.strip(),
+                relation=p.relationship,
+                phone=(p.phone or "").strip() or None,
+                email=p.email,
+                is_emergency=p.is_emergency,
+                position=i,
+            )
+            for i, p in enumerate(data.people)
+        )
+        await session.flush()
+        return await _profile(session, contact)
+
+
+async def _profile(session: Any, contact: m.Contact) -> ContactProfile:
+    people = await session.scalars(
+        select(m.ContactPerson).where(m.ContactPerson.contact_id == contact.id).order_by(m.ContactPerson.position)
+    )
+    cards = await _pipelines(session, [contact.id])
+    return ContactProfile.from_model(contact, list(people), cards.get(contact.id))
 
 
 class LeadController(Controller):

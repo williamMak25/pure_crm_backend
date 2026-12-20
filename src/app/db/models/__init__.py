@@ -11,6 +11,7 @@ from app.db.models._accounts import (
 from app.db.models._crm import (
     Consultant,
     Contact,
+    ContactPerson,
     Deal,
     DealActivity,
     DealMessage,
@@ -55,6 +56,7 @@ from app.db.models._hr import (
     LeaveType,
     PayrollRecord,
     PerformanceReview,
+    PerformanceReviewVersion,
     SalaryChange,
 )
 from app.db.models._invoices import Invoice, InvoiceEvent, Payment
@@ -65,6 +67,7 @@ from app.db.models._projects import (
     ChecklistItem,
     Task,
     TaskActivity,
+    TaskChecklist,
     TaskComment,
     TaskList,
     task_member,
@@ -98,6 +101,7 @@ __all__ = (
     "Company",
     "Consultant",
     "Contact",
+    "ContactPerson",
     "ContactStatus",
     "Deal",
     "DocumentSequence",
@@ -123,6 +127,7 @@ __all__ = (
     "KpiTarget",
     "AttendanceSettings",
     "PerformanceReview",
+    "PerformanceReviewVersion",
     "PermissionAction",
     "PipelineStage",
     "Product",
@@ -140,6 +145,7 @@ __all__ = (
     "TaskActivity",
     "StoredFile",
     "SavedFilter",
+    "TaskChecklist",
     "TaskComment",
     "TaskList",
     "TransactionStatus",
