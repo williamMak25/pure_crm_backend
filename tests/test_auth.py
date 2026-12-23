@@ -96,7 +96,7 @@ async def test_app_always_works_in_the_main_company(client: AsyncTestClient[Lite
     await login(client, SALES)
     use_company(client, "GPM")
     me = (await client.get("/api/me")).json()
-    assert me["company"] == "PURE Education" and me["role"] == "Staff" and "crm" in me["permissions"]
+    assert me["company"] == "PURE Education" and me["role"] == "Marketing" and "crm" in me["permissions"]
     assert (await client.get("/api/crm/contacts")).status_code == 200
 
 

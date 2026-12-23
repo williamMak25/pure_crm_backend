@@ -125,12 +125,16 @@ class UserUpdate(CamelizedBaseStruct, omit_defaults=True):
 
 
 class UserWithPassword(CamelizedBaseStruct):
-    """After "Add User" or "Reset password". There is no email service yet, so the password is shown once."""
+    """After "Add User" or "Reset password": the sign-in details are emailed, and the password is also shown once."""
 
     user: AppUserDetail
     temporary_password: str | None
     """None when an existing account was added to this company."""
     existing_account: bool = False
+    emailed: bool = False
+    """The sign-in email went out."""
+    email_problem: str | None = None
+    """Why it didn't (share the password another way)."""
 
 
 # ---------- company ----------

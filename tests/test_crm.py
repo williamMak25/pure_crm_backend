@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from uuid import uuid4
 
-from tests.conftest import ADMIN, SALES
+from tests.conftest import ADMIN, MANAGER, SALES
 from tests.test_auth import login
 
 if TYPE_CHECKING:
@@ -63,14 +63,14 @@ async def test_contact_validation(client: AsyncTestClient[Litestar]) -> None:
 
 
 async def test_staff_crm_rights(client: AsyncTestClient[Litestar]) -> None:
-    await login(client, SALES)  # Staff at PURE Education
+    await login(client, SALES)  # Marketing at PURE Education
     mine = await client.post("/api/crm/contacts", json={"name": unique("Pure lead")})
     assert mine.status_code == 201
     assert mine.json()["owner"] == "Test Sales"
     companies = {row["business"] for row in (await client.get("/api/crm/contacts")).json()["items"]}
     assert companies == {"PURE Education"}
 
-    # The Staff role can create and update in CRM but not delete.
+    # The Marketing role can create and update in CRM but not delete.
     assert (await client.delete(f"/api/crm/contacts/{mine.json()['id']}")).status_code == 403
 
 
@@ -90,6 +90,40 @@ async def test_universities_and_consultants(client: AsyncTestClient[Litestar]) -
     assert consultant.json()["company"] == "XYZ Group" and consultant.json()["business"] == "PURE Education"
     listed = (await client.get("/api/crm/consultants", params={"status": "Active"})).json()
     assert consultant.json()["id"] in {row["id"] for row in listed["items"]}
+
+    # Only a Super Admin deletes universities and consultants (the Manager role has CRM delete, but isn't one).
+    await login(client, MANAGER)
+    assert (await client.delete(f"/api/crm/universities/{uni.json()['id']}")).status_code == 403
+    assert (await client.delete(f"/api/crm/consultants/{consultant.json()['id']}")).status_code == 403
+    await login(client, ADMIN)
+    assert (await client.delete(f"/api/crm/universities/{uni.json()['id']}")).status_code == 204
+    assert (await client.delete(f"/api/crm/consultants/{consultant.json()['id']}")).status_code == 204
+
+
+async def test_duplicate_names_are_flagged(client: AsyncTestClient[Litestar]) -> None:
+    await login(client, ADMIN)
+    name = unique("Aung Twin")
+    lead = (await client.post("/api/crm/leads", json={"name": name})).json()
+    stages = (await client.get("/api/crm/pipeline")).json()
+    card = (await client.post(f"/api/crm/pipeline/{stages[0]['id']}/deals", json={"name": unique("Other")})).json()
+
+    # Case and extra spaces don't hide a duplicate; leads and pipeline cards are both checked.
+    found = (await client.get("/api/crm/duplicates", params={"name": f"  {name.upper()} "})).json()
+    assert [(h["kind"], h["id"]) for h in found] == [("lead", lead["id"])]
+    found = (await client.get("/api/crm/duplicates", params={"name": card["name"]})).json()
+    assert [(h["kind"], h["dealId"]) for h in found] == [("deal", card["id"])]
+
+    # Someone else adds the same name anyway: the Super Admin is told.
+    await login(client, SALES)
+    again = await client.post("/api/crm/leads", json={"name": name})
+    assert again.status_code == 201
+    await login(client, ADMIN)
+    notes = (await client.get("/api/notifications")).json()["items"]
+    assert any(n["title"] == f"Possible duplicate: {name}" for n in notes)
+    unique_name = unique("Nobody Else")
+    await client.post("/api/crm/leads", json={"name": unique_name})
+    notes = (await client.get("/api/notifications")).json()["items"]
+    assert not any(n["title"] == f"Possible duplicate: {unique_name}" for n in notes)
 
 
 async def test_pipeline(client: AsyncTestClient[Litestar]) -> None:

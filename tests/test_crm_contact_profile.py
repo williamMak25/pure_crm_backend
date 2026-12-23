@@ -35,9 +35,44 @@ async def test_pipeline_contacts_are_in_the_contact_list(client: AsyncTestClient
     assert (await client.get(f"/api/crm/leads/{lead['id']}")).json()["email"] == "p@x.io"
     assert (await client.get(f"/api/crm/deals/{converted['dealId']}")).json()["contactId"] == lead["id"]
 
-    # Pipeline contacts can't be deleted from the Contact List (the card would lose its student).
-    refused = await client.delete(f"/api/crm/contacts/{lead['id']}")
-    assert refused.status_code == 400 and "pipeline" in refused.json()["message"]
+    # The delete warning lists what goes with the contact; deleting takes the card along.
+    await client.post(f"/api/crm/deals/{converted['dealId']}/messages", json={"kind": "note", "body": "Called"})
+    await client.put(
+        f"/api/crm/contacts/{lead['id']}/profile", json={"people": [{"name": "Mum", "relationship": "Mother"}]}
+    )
+    usage = (await client.get(f"/api/crm/contacts/{lead['id']}/usage")).json()
+    assert [c["dealId"] for c in usage["cards"]] == [converted["dealId"]]
+    assert (usage["notes"], usage["people"], usage["invoices"], usage["canDelete"]) == (1, 1, 0, True)
+    assert (await client.delete(f"/api/crm/contacts/{lead['id']}")).status_code == 204
+    assert (await client.get(f"/api/crm/deals/{converted['dealId']}")).status_code == 404
+    assert await _contact_list(client, name) == []
+
+
+async def test_contacts_on_sales_records_cant_be_deleted(client: AsyncTestClient[Litestar]) -> None:
+    from datetime import date
+    from decimal import Decimal
+
+    from app.config import alchemy
+    from app.db import models as m
+
+    await login(client, ADMIN)
+    student = (await client.post("/api/crm/contacts", json={"name": unique("Customer")})).json()
+    async with alchemy.get_session() as session:
+        contact = await session.get(m.Contact, student["id"])
+        session.add(
+            m.Quotation(
+                business_id=contact.business_id,
+                contact_id=contact.id,
+                quotation_no=unique("Q"),
+                quote_date=date(2026, 12, 1),
+                total=Decimal("100"),
+            )
+        )
+        await session.commit()
+    usage = (await client.get(f"/api/crm/contacts/{student['id']}/usage")).json()
+    assert usage["quotations"] == 1 and usage["canDelete"] is False
+    refused = await client.delete(f"/api/crm/contacts/{student['id']}")
+    assert refused.status_code == 409 and "1 quotation" in refused.json()["message"]
 
 
 async def test_student_details_and_parents(client: AsyncTestClient[Litestar]) -> None:

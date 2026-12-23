@@ -69,7 +69,7 @@ async def database() -> AsyncIterator[None]:
         await conn.run_sync(orm_registry.metadata.create_all)
     async with alchemy.get_session() as session:
         await _seed(session, ADMIN[0], ADMIN[1], "Test Admin")
-        await _create_user(session, SALES[0], "Test Sales", SALES[1], "Staff", ("pure-education",))
+        await _create_user(session, SALES[0], "Test Sales", SALES[1], "Marketing", ("pure-education",))
         await _create_user(session, MANAGER[0], "Test Manager", MANAGER[1], "Manager", ("pure-education",))
         await _create_user(session, CONSULTANT[0], "Test Consultant", CONSULTANT[1], "Consultant", ("pure-education",))
         await session.commit()

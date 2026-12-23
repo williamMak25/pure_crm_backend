@@ -94,6 +94,16 @@ class ListUpdate(CamelizedBaseStruct, omit_defaults=True):
     position: Annotated[int, msgspec.Meta(ge=0)] | msgspec.UnsetType = msgspec.UNSET
 
 
+PREVIEW_LENGTH = 160
+
+
+def _preview(text: str | None) -> str | None:
+    """The description's first PREVIEW_LENGTH characters, on one line."""
+    if not text or not (flat := " ".join(text.split())):
+        return None
+    return flat if len(flat) <= PREVIEW_LENGTH else flat[: PREVIEW_LENGTH - 1].rstrip() + "…"
+
+
 # ---------- Cards ----------
 class Task(CamelizedBaseStruct):
     """A card in a list ("Trello Board Card")."""
@@ -109,6 +119,8 @@ class Task(CamelizedBaseStruct):
     due_date: dt.date | None
     completed: bool
     has_description: bool
+    description_preview: str | None
+    """The start of the description, shown on the card on the board."""
     attachments: int
     checklist_done: int
     checklist_total: int
@@ -128,6 +140,7 @@ class Task(CamelizedBaseStruct):
             due_date=t.due_date,
             completed=t.completed_at is not None,
             has_description=bool(t.description),
+            description_preview=_preview(t.description),
             attachments=attachments,
             checklist_done=sum(1 for c in t.checklist if c.done),
             checklist_total=len(t.checklist),

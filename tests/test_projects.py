@@ -246,7 +246,7 @@ async def test_rename_and_delete_boards_and_cards(client: AsyncTestClient[Litest
     await client.post(f"/api/projects/boards/{board['id']}/members", json={"user": SALES[0], "access": "Member"})
     await client.post("/api/auth/logout")
 
-    # A board Member with only Projects read/update (Staff) can edit cards but not delete them or the board.
+    # A board Member with only Projects read/update (Marketing) can edit cards but not delete them or the board.
     await login(client, SALES)
     assert (await client.delete(f"/api/projects/tasks/{other['id']}")).status_code == 403
     assert (await client.delete(f"/api/projects/boards/{board['id']}")).status_code == 403

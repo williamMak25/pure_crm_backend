@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 import msgspec
@@ -112,10 +112,13 @@ class EmployeeLogin(CamelizedBaseStruct):
     temporary_password: str | None
     """None when an account with this email already existed (it was linked, and keeps its password)."""
     existing_account: bool
+    emailed: bool = False
+    """The sign-in email went out (a new account, or an existing one newly added to this company)."""
+    email_problem: str | None = None
 
 
 class EmployeeLoginCreate(CamelizedBaseStruct):
-    """Optional body of "Create a new login": the account's role (blank = Staff)."""
+    """Optional body of "Create a new login": the account's role (blank = Marketing)."""
 
     role_id: UUID | None = None
 
@@ -499,7 +502,7 @@ Quarter = Annotated[str, msgspec.Meta(pattern=r"^\d{4}-Q[1-4]$")]
 
 
 class KpiMetric(CamelizedBaseStruct):
-    """A KPI the system counts by itself."""
+    """A KPI: one the system counts by itself, or the company's own (`custom`, actuals typed in)."""
 
     key: str
     label: str
@@ -511,6 +514,23 @@ class KpiMetric(CamelizedBaseStruct):
     needs_account: bool
     """Counted from the employee's sign-in account (CRM and project work), so it needs a Login Account."""
     description: str
+    custom: bool = False
+
+
+class KpiMetricInput(CamelizedBaseStruct):
+    """A company's own KPI (Super Admin and Manager)."""
+
+    label: Annotated[str, msgspec.Meta(min_length=1, max_length=100)]
+    unit: Literal["count", "money", "percent"] = "count"
+    higher_is_better: bool = True
+    description: Annotated[str, msgspec.Meta(max_length=500)] | None = None
+
+
+class KpiActualInput(CamelizedBaseStruct):
+    """A typed-in actual for one of the employee's KPIs that month; None goes back to the system's count."""
+
+    metric: Annotated[str, msgspec.Meta(min_length=1, max_length=50)]
+    actual: Annotated[float, msgspec.Meta(ge=0, le=1_000_000_000_000)] | None = None
 
 
 class KpiTargetInput(CamelizedBaseStruct):
@@ -541,6 +561,10 @@ class KpiLine(CamelizedBaseStruct):
     """None when there was nothing to measure (e.g. no activities due), or no Login Account for a CRM KPI."""
     achievement: float | None
     """Percent of target reached, capped at 120."""
+    manual: bool = False
+    """The actual was typed in by a Super Admin or Manager (not counted by the system)."""
+    custom: bool = False
+    """The company's own KPI: its actual is only ever typed in."""
 
 
 class EmployeeRef(CamelizedBaseStruct):
@@ -564,6 +588,8 @@ class Scorecard(CamelizedBaseStruct):
     lines: list[KpiLine]
     score: float | None
     band: str | None
+    measured_weight: int = 0
+    """How much of the weight the score rests on: KPIs with nothing to measure are left out of it."""
 
 
 class ReviewMonth(CamelizedBaseStruct):

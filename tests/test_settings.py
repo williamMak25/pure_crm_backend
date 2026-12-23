@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from tests.conftest import ADMIN, SALES
 from tests.test_auth import login
+from tests.test_crm import unique
 
 if TYPE_CHECKING:
     from litestar import Litestar
@@ -18,7 +19,7 @@ def new_email() -> str:
 async def add_user(client: AsyncTestClient[Litestar], email: str | None = None, **extra: str) -> dict:
     email = email or new_email()
     created = await client.post(
-        "/api/settings/users", json={"name": f"Aye {email[5:13]}", "email": email, "role": "Staff", **extra}
+        "/api/settings/users", json={"name": f"Aye {email[5:13]}", "email": email, "role": "Marketing", **extra}
     )
     assert created.status_code == 201, created.text
     return created.json()
@@ -28,18 +29,41 @@ async def test_members_are_per_company(client: AsyncTestClient[Litestar]) -> Non
     await login(client, ADMIN)
     created = await add_user(client, phone="09 111 222 333")
     user, password = created["user"], created["temporaryPassword"]
-    assert user["role"] == "Staff" and user["companies"] == ["PURE Education"] and len(password) >= 10
+    assert user["role"] == "Marketing" and user["companies"] == ["PURE Education"] and len(password) >= 10
     crm = next(p for p in user["permissions"] if p["module"] == "CRM & Contacts")
     assert crm["actions"]["read"] and not crm["actions"]["delete"]
 
     found = (await client.get("/api/settings/users", params={"search": user["email"]})).json()
     assert found["total"] == 1
 
-    again = await client.post("/api/settings/users", json={"name": "X", "email": user["email"], "role": "Staff"})
+    again = await client.post("/api/settings/users", json={"name": "X", "email": user["email"], "role": "Marketing"})
     assert again.status_code == 400
 
     roles = {r["name"]: r for r in (await client.get("/api/settings/roles")).json()}
-    assert list(roles) == ["Super Admin", "Admin", "Manager", "Accountant", "HR", "Staff", "Consultant"]
+    assert list(roles) == [
+        "Super Admin",
+        "Admin",
+        "Manager",
+        "Accountant",
+        "HR",
+        "Marketing",
+        "Content Writer",
+        "Graphic Designer",
+        "Consultant",
+    ]
+    assert "Staff" not in roles
+
+    # Content Writer / Graphic Designer: project boards, and leads read-only.
+    made = await add_user(client, role="Content Writer")
+    writer, writer_password = made["user"], made["temporaryPassword"]
+    await client.post("/api/auth/logout")
+    await login(client, (writer["email"], writer_password))
+    perms = (await client.get("/api/me")).json()["permissions"]
+    assert sorted(perms["projects"]) == ["create", "read", "update"] and perms["crm"] == ["read"]
+    assert "sales" not in perms and "hr" not in perms
+    await client.post("/api/auth/logout")
+    await login(client, ADMIN)
+
     updated = await client.patch(f"/api/settings/users/{user['id']}", json={"roleId": roles["Accountant"]["id"]})
     assert updated.status_code == 200 and updated.json()["role"] == "Accountant"
 
@@ -158,10 +182,53 @@ async def test_security_and_own_password(client: AsyncTestClient[Litestar]) -> N
     ).status_code == 400
     changed = await client.post("/api/me/password", json={"currentPassword": password, "newPassword": "NewPass123!"})
     assert changed.status_code == 204
-    assert (await client.get("/api/settings/users")).status_code == 403  # Staff has no Settings permission
+    assert (await client.get("/api/settings/users")).status_code == 403  # Marketing has no Settings permission
     await client.post("/api/auth/logout")
     assert (await client.post("/api/auth/login", json={"email": email, "password": "NewPass123!"})).status_code == 200
 
     await client.post("/api/auth/logout")
     await login(client, SALES)
     assert (await client.get("/api/settings/company")).status_code == 403
+
+
+async def test_sign_in_details_are_emailed(client: AsyncTestClient[Litestar]) -> None:
+    from app.lib import email as mail
+
+    await login(client, ADMIN)
+    mail.outbox.clear()
+    created = await add_user(client)
+    user, password = created["user"], created["temporaryPassword"]
+    assert created["emailed"] is True and created["emailProblem"] is None
+    [sent] = mail.outbox
+    assert sent.to == user["email"] and "PURE ERP account" in sent.subject
+    assert password in sent.text and "/login" in sent.text and "Change password" in sent.text
+
+    # A new temporary password is emailed too.
+    mail.outbox.clear()
+    reset = (await client.post(f"/api/settings/users/{user['id']}/reset-password")).json()
+    [sent] = mail.outbox
+    assert reset["emailed"] is True and reset["temporaryPassword"] in sent.text and "reset" in sent.subject
+
+    # HR's "Create new login" emails the new account.
+    mail.outbox.clear()
+    employee = (
+        await client.post("/api/hr/employees", json={"name": unique("Login Mail"), "email": new_email()})
+    ).json()
+    made = (await client.post(f"/api/hr/employees/{employee['id']}/login")).json()
+    [sent] = mail.outbox
+    assert made["emailed"] is True and sent.to == employee["email"] and made["temporaryPassword"] in sent.text
+
+    # When the email can't be sent, the account is still made and the admin is told why.
+    async def refuse(_: object) -> None:
+        raise mail.EmailError("The email could not be sent: domain not verified")
+
+    import app.domain.accounts.welcome as welcome
+
+    original = welcome.send_email
+    welcome.send_email = refuse  # type: ignore[assignment]
+    try:
+        failed = await add_user(client)
+    finally:
+        welcome.send_email = original  # type: ignore[assignment]
+    assert failed["emailed"] is False and "domain not verified" in failed["emailProblem"]
+    assert failed["temporaryPassword"]

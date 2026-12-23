@@ -55,7 +55,7 @@ ROLES: dict[str, tuple[str, dict[str, tuple[str, ...]]]] = {
             "hr": ("create", "read", "update", "approve"),
         },
     ),
-    "Staff": (
+    "Marketing": (
         "Day-to-day CRM, sales and project work.",
         {
             "overview": ("read",),
@@ -65,12 +65,22 @@ ROLES: dict[str, tuple[str, dict[str, tuple[str, ...]]]] = {
             "invoices": ("create", "read"),
         },
     ),
+    "Content Writer": (
+        "Writes content on project boards; can look up leads.",
+        {"overview": ("read",), "crm": ("read",), "projects": ("create", "read", "update")},
+    ),
+    "Graphic Designer": (
+        "Designs on project boards; can look up leads.",
+        {"overview": ("read",), "crm": ("read",), "projects": ("create", "read", "update")},
+    ),
     "Consultant": (
         "Views leads, the pipeline and follow-ups without changing them.",
         {"overview": ("read",), "crm": ("read",)},
     ),
 }
 SYSTEM_ROLE = "Super Admin"
+DEFAULT_MEMBER_ROLE = "Marketing"
+"""Role of accounts made for people automatically: HR's "Create new login", CRM's "New sales person", Odoo import."""
 LEAVE_TYPES = (
     ("Annual Leave", True, 10),
     ("Casual Leave", True, 6),

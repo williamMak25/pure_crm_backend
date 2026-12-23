@@ -113,7 +113,7 @@ async def _create_user(
 @click.option("--email", required=True)
 @click.option("--name", required=True)
 @click.option("--password", prompt=True, hide_input=True, confirmation_prompt=True)
-@click.option("--role", "role_name", default="Staff", show_default=True)
+@click.option("--role", "role_name", default="Marketing", show_default=True)
 @click.option(
     "--business",
     "business_slugs",

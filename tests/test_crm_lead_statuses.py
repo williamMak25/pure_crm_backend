@@ -74,7 +74,7 @@ async def test_consultants_tab_records_are_pickable(client: AsyncTestClient[Lite
     person = people[record["userId"]]
     assert person["consultant"] is True and person["canSignIn"] is False and person["name"] == record["name"]
     assert person["role"] == "Consultant"
-    # Staff members aren't consultants.
+    # Marketing members aren't consultants.
     assert next(p for p in people.values() if p["name"] == "Test Sales")["consultant"] is False
 
     stages = (await client.get("/api/crm/pipeline")).json()
@@ -105,7 +105,7 @@ async def test_new_salesperson_by_name_only(client: AsyncTestClient[Litestar]) -
     created = await client.post("/api/crm/people", json={"name": unique("Ko Sales")})
     assert created.status_code == 201, created.text
     person = created.json()
-    assert person["role"] == "Staff" and person["canSignIn"] is False and person["consultant"] is False
+    assert person["role"] == "Marketing" and person["canSignIn"] is False and person["consultant"] is False
     assert person["email"].endswith("@no-login.invalid")
     lead = (await client.post("/api/crm/leads", json={"name": unique("Sold"), "salespersonId": person["id"]})).json()
     assert lead["salesperson"] == {"id": person["id"], "name": person["name"]}

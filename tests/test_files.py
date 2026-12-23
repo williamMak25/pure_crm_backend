@@ -98,3 +98,25 @@ async def test_card_files_and_sweep(client: AsyncTestClient[Litestar]) -> None:
     assert result["detached"] >= 2
     assert await get_storage().size(first["key"]) is not None  # objects wait an hour before removal
     await client.delete(f"/api/projects/boards/{board['id']}")
+
+
+async def test_a_card_cover_from_its_files(client: AsyncTestClient[Litestar]) -> None:
+
+    await login(client, ADMIN)
+    board = await make_board(client)
+    card = (await client.post(f"/api/projects/lists/{board['lists'][0]['id']}/tasks", json={"title": "Poster"})).json()
+    photo = await upload(client, "task", card["id"], "poster.png", b"\x89PNG....")
+    long_text = "Line one of the brief.\n\n" + "word " * 60
+    await client.patch(
+        f"/api/projects/tasks/{card['id']}", json={"cover": f"file:{photo['id']}", "description": long_text}
+    )
+    listed = (await client.get(f"/api/projects/boards/{board['id']}")).json()["lists"][0]["tasks"][0]
+    assert listed["cover"] == f"file:{photo['id']}"
+    assert (
+        listed["descriptionPreview"].startswith("Line one of the brief. word")
+        and listed["descriptionPreview"][-1] == "…"
+    )
+
+    # Deleting the picture also removes it as the cover.
+    assert (await client.delete(f"/api/files/{photo['id']}")).status_code == 204
+    assert (await client.get(f"/api/projects/tasks/{card['id']}")).json()["cover"] is None

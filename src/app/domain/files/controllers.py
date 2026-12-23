@@ -118,6 +118,11 @@ class FileController(Controller):
     ) -> Response[None]:
         stored = await service.get_file(db_session, current_user, file_id, write=True)
         key = stored.key
+        if stored.entity_type == "task":
+            # A card whose cover was this picture ("Add cover photo" in its files, stored as "file:<id>") loses it.
+            task = await db_session.get(m.Task, stored.entity_id)
+            if task is not None and task.cover_url == f"file:{stored.id}":
+                task.cover_url = None
         await db_session.delete(stored)
         # The stored bytes go once the response is sent, i.e. after the row's deletion is committed.
         return Response(None, status_code=HTTP_204_NO_CONTENT, background=BackgroundTask(get_storage().delete, [key]))

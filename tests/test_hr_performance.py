@@ -49,7 +49,7 @@ async def test_kpis_scorecards_and_reviews(client: AsyncTestClient[Litestar]) ->
     await client.patch(f"/api/crm/deals/{deals[0]}", json={"amount": 5000000})
     assert (await client.patch(f"/api/crm/deals/{deals[0]}", json={"status": "Won"})).status_code == 200
     assert (await client.patch(f"/api/crm/deals/{deals[1]}", json={"status": "Lost"})).status_code == 200
-    # Staff can't set targets.
+    # Marketing can't set targets.
     body = {"targets": [{"metric": "deals_won", "target": 2, "weight": 100}]}
     assert (
         await client.put(f"/api/hr/performance/targets/{seller['id']}", params={"month": month}, json=body)
@@ -198,3 +198,73 @@ async def test_kpis_scorecards_and_reviews(client: AsyncTestClient[Litestar]) ->
     notes = (await client.get("/api/notifications")).json()["items"]
     assert any(n["title"].endswith("performance review was updated") for n in notes)
     assert (await client.get(review_url, params={"quarter": quarter})).json()["history"] == []  # HR only
+
+
+async def test_custom_kpis_and_manual_actuals(client: AsyncTestClient[Litestar]) -> None:
+    from app.cli.commands import _create_user
+    from app.config import alchemy
+
+    month = today().strftime("%Y-%m")
+    await login(client, ADMIN)
+    use_company(client, "PURE Education")
+    worker = (await client.post("/api/hr/employees", json={"name": unique("Writer")})).json()
+
+    # Super Admin and Manager add the company's own KPIs; the HR role (another approver) can't.
+    hr_user = (f"{unique('hrkpi').replace(' ', '.').lower()}@test.local", "HrKpi123!")
+    async with alchemy.get_session() as session:
+        await _create_user(session, hr_user[0], "Test HR KPI", hr_user[1], "HR", ("pure-education",))
+        await session.commit()
+    await login(client, hr_user)
+    use_company(client, "PURE Education")
+    assert (await client.post("/api/hr/performance/metrics", json={"label": "Nope"})).status_code == 403
+    await login(client, MANAGER)
+    use_company(client, "PURE Education")
+    label = unique("Articles written")
+    made = await client.post("/api/hr/performance/metrics", json={"label": label, "unit": "count"})
+    assert made.status_code == 201, made.text
+    key = made.json()["key"]
+    assert key.startswith("custom_") and made.json()["custom"] is True and made.json()["group"] == "Custom"
+    assert (await client.post("/api/hr/performance/metrics", json={"label": label})).status_code == 400
+    renamed = await client.put(f"/api/hr/performance/metrics/{key}", json={"label": f"{label} (blog)"})
+    assert renamed.json()["label"] == f"{label} (blog)"
+    assert key in {x["key"] for x in (await client.get("/api/hr/performance/metrics")).json()}
+
+    targets = {
+        "targets": [
+            {"metric": key, "target": 10, "weight": 50},
+            {"metric": "activities_on_time", "target": 95, "weight": 50},
+        ]
+    }
+    url = f"/api/hr/performance/targets/{worker['id']}"
+    card = (await client.put(url, params={"month": month}, json=targets)).json()
+    # Nothing measured yet: no score, and none of the weight counts.
+    assert card["score"] is None and card["measuredWeight"] == 0
+
+    # A typed-in actual: 12 of 10 articles = 120%. The score rests on that half of the weight.
+    actual_url = f"/api/hr/performance/actuals/{worker['id']}"
+    card = (await client.put(actual_url, params={"month": month}, json={"metric": key, "actual": 12})).json()
+    line = next(x for x in card["lines"] if x["metric"] == key)
+    assert (line["actual"], line["achievement"], line["manual"], line["custom"]) == (12, 120, True, True)
+    assert card["score"] == 120 and card["measuredWeight"] == 50
+    # An automatic KPI can be overridden too, then handed back to the system.
+    card = (
+        await client.put(actual_url, params={"month": month}, json={"metric": "activities_on_time", "actual": 90})
+    ).json()
+    assert card["measuredWeight"] == 100 and next(x for x in card["lines"] if x["manual"] and not x["custom"])
+    card = (await client.put(actual_url, params={"month": month}, json={"metric": "activities_on_time"})).json()
+    assert card["measuredWeight"] == 50
+    # Saving the targets again keeps the typed-in actual.
+    card = (await client.put(url, params={"month": month}, json=targets)).json()
+    assert next(x for x in card["lines"] if x["metric"] == key)["actual"] == 12
+    missing = await client.put(actual_url, params={"month": month}, json={"metric": "late_days", "actual": 1})
+    assert missing.status_code == 400
+
+    await login(client, hr_user)
+    use_company(client, "PURE Education")
+    assert (await client.put(actual_url, params={"month": month}, json={"metric": key, "actual": 1})).status_code == 403
+
+    await login(client, MANAGER)
+    use_company(client, "PURE Education")
+    assert (await client.delete(f"/api/hr/performance/metrics/{key}")).status_code == 400  # still a target
+    await client.put(url, params={"month": month}, json={"targets": []})
+    assert (await client.delete(f"/api/hr/performance/metrics/{key}")).status_code == 204

@@ -30,6 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import models as m
 from app.domain.accounts.guards import is_company_super_admin, requires_permission
 from app.domain.accounts.members import company_role, has_placeholder_email
+from app.domain.accounts.welcome import Sender, email_sign_in
 from app.domain.crm.filters import company_today
 from app.domain.hr.schemas import (
     Attendance,
@@ -68,6 +69,7 @@ from app.domain.hr.schemas import (
 )
 from app.domain.notifications.controllers import notify
 from app.domain.organization.scope import ListQuery, company_members, provide_list_query
+from app.domain.organization.setup import DEFAULT_MEMBER_ROLE
 from app.lib import crypt, xlsx
 from app.lib.exceptions import ApplicationClientError, ApplicationConflictError
 from app.lib.schema import Paginated
@@ -81,8 +83,8 @@ can_approve = requires_permission(m.AppModule.HR, m.PermissionAction.APPROVE)
 
 list_query_dependency = Provide(provide_list_query, sync_to_thread=False)
 STARTING_SALARY = "Starting salary"
-LOGIN_ROLE = "Staff"
-"""Role of a login created from HR; admins can change it in Settings → Users."""
+LOGIN_ROLE = DEFAULT_MEMBER_ROLE
+"""Role of a login created from HR (Marketing); admins can change it in Settings → Users."""
 CENT = Decimal("0.01")
 
 
@@ -231,7 +233,7 @@ async def _next_employee_no(session: AsyncSession, company: m.Business) -> str:
 
 
 async def _login_role(session: AsyncSession, user: m.User, company: m.Business, role_id: UUID | None) -> m.Role:
-    """Role of a login made from HR: Staff unless another is picked. Another role is User Management work."""
+    """Role of a login made from HR: Marketing unless another is picked. Another role is User Management work."""
     if role_id is None:
         return await company_role(session, company.id, LOGIN_ROLE)
     role = await session.scalar(select(m.Role).where(m.Role.id == role_id, m.Role.business_id == company.id))
@@ -455,10 +457,11 @@ class EmployeeController(Controller):
     ) -> EmployeeLogin:
         """Give an employee a sign-in account from their name, email and phone, and link it ("Login Account").
 
-        The account joins this company with the picked role (Staff if none; an admin can change it later) and a
+        The account joins this company with the picked role (Marketing if none; an admin can change it later) and a
         temporary password, shown once. If an account with that email exists, it is linked instead (and joins
         this company with that role if it wasn't a member), keeping its password.
         """
+        sender = Sender.of(current_user, company)
         employee = await _employee(db_session, company, employee_id)
         role = await _login_role(db_session, current_user, company, data.role_id if data else None)
         if employee.user_id:
@@ -467,6 +470,7 @@ class EmployeeController(Controller):
             raise ApplicationClientError(f"Add {employee.name}'s email first: it is their sign-in name")
         user = await db_session.scalar(select(m.User).where(func.lower(m.User.email) == employee.email.lower()))
         password = None
+        joined = False
         if user is not None:
             taken = await db_session.scalar(
                 select(m.Employee.name).where(m.Employee.business_id == company.id, m.Employee.user_id == user.id)
@@ -475,6 +479,7 @@ class EmployeeController(Controller):
                 raise ApplicationConflictError(f"{user.email} is already the account of {taken}")
             if not (user.is_superuser or user.membership(company.id)):
                 db_session.add(m.Membership(user_id=user.id, business_id=company.id, role_id=role.id))
+                joined = True
         else:
             password = secrets.token_urlsafe(9)
             user = m.User(
@@ -490,12 +495,18 @@ class EmployeeController(Controller):
             await db_session.flush()
         employee.user_id, employee.user = user.id, user
         await db_session.flush()
+        # A new account gets its sign-in details; an existing one is told it can now use this company.
+        sent = (
+            await email_sign_in(user, sender, "new" if password else "added", password) if password or joined else None
+        )
         return EmployeeLogin(
             employee=Employee.from_model(employee),
             name=user.name,
             email=user.email,
             temporary_password=password,
             existing_account=password is None,
+            emailed=bool(sent and sent.emailed),
+            email_problem=sent.problem if sent else None,
         )
 
     @post("/{employee_id:uuid}/salary", operation_id="ChangeSalary", guards=[can_approve])

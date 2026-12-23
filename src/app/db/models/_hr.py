@@ -212,6 +212,24 @@ class KpiTarget(BusinessScopedMixin, UUIDv7AuditBase):
     weight: Mapped[int] = mapped_column(Integer)
     """Percent; an employee's weights for a month add up to 100."""
     set_by_id: Mapped[UUID | None] = mapped_column(ForeignKey("user_account.id", ondelete="SET NULL"), default=None)
+    manual_actual: Mapped[Decimal | None] = mapped_column(Numeric(16, 2), default=None)
+    """An actual typed in by a Super Admin or Manager: used instead of the system's count (custom KPIs need it)."""
+    manual_by_id: Mapped[UUID | None] = mapped_column(ForeignKey("user_account.id", ondelete="SET NULL"), default=None)
+
+
+class KpiDefinition(BusinessScopedMixin, UUIDv7AuditBase):
+    """A company's own KPI (beyond the ones the system counts). Its actuals are entered by hand each month."""
+
+    __tablename__ = "kpi_definition"
+    __table_args__ = (UniqueConstraint("business_id", "key", name="uq_kpi_definition_business_key"),)
+
+    key: Mapped[str] = mapped_column(String(50))
+    """"custom_…": what `kpi_target.metric` stores."""
+    label: Mapped[str] = mapped_column(String(100))
+    unit: Mapped[str] = mapped_column(String(20))
+    """count, money or percent."""
+    higher_is_better: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    description: Mapped[str | None] = mapped_column(Text, default=None)
 
 
 class PerformanceReview(BusinessScopedMixin, UUIDv7AuditBase):

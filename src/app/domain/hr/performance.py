@@ -22,10 +22,10 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Annotated
-from uuid import UUID
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
-from litestar import Controller, get, post, put
+from litestar import Controller, delete, get, post, put
 from litestar.di import NamedDependency
 from litestar.exceptions import NotFoundException, PermissionDeniedException
 from litestar.params import FromPath, FromQuery, JSONBody, QueryParameter
@@ -38,9 +38,11 @@ from app.domain.crm.filters import company_today
 from app.domain.hr.controllers import _employee, _month, _viewer, can_approve, mark_absences
 from app.domain.hr.schemas import (
     EmployeeRef,
+    KpiActualInput,
     KpiCopy,
     KpiLine,
     KpiMetric,
+    KpiMetricInput,
     KpiTargetSet,
     Month,
     Quarter,
@@ -63,13 +65,20 @@ KPI_WEIGHT = 70
 """Share of the KPI score in a review's final score; the rest is the manager's rating."""
 COMPETENCIES = ("Quality of work", "Teamwork", "Communication", "Reliability", "Initiative")
 NOT_STARTED, DRAFT, SUBMITTED = "Not started", "Draft", "Submitted"
-EDIT_SUBMITTED_ROLE = "Manager"
-"""Besides Super Admin, the role that may edit a review after it is submitted (the client's choice)."""
+MANAGER_ROLE = "Manager"
+CUSTOM_PREFIX = "custom_"
+"""Keys of a company's own KPIs."""
 
 
-def can_edit_submitted(user: m.User, company: m.Business) -> bool:
+def super_admin_or_manager(user: m.User, company: m.Business) -> bool:
+    """The client's choice of who edits submitted reviews, manages custom KPIs and types in actuals."""
     role = user.role_in(company.id)
-    return is_company_super_admin(user, company.id) or (role is not None and role.name == EDIT_SUBMITTED_ROLE)
+    return is_company_super_admin(user, company.id) or (role is not None and role.name == MANAGER_ROLE)
+
+
+def _require_super_admin_or_manager(user: m.User, company: m.Business) -> None:
+    if not super_admin_or_manager(user, company):
+        raise PermissionDeniedException(detail="Only Super Admin and Manager can do this")
 
 
 Actuals = dict[UUID, float | None]
@@ -104,7 +113,8 @@ class Metric:
     higher_is_better: bool
     needs_account: bool
     description: str
-    count: Callable[[AsyncSession, m.Business, list[m.Employee], Period], Awaitable[Actuals]]
+    count: Callable[[AsyncSession, m.Business, list[m.Employee], Period], Awaitable[Actuals]] | None
+    """None for a company's own KPIs: their actuals are typed in."""
 
 
 # ---------- counting ----------
@@ -459,6 +469,20 @@ METRICS: dict[str, Metric] = {
 }
 
 
+async def company_metrics(session: AsyncSession, company: m.Business) -> dict[str, Metric]:
+    """The KPIs the system counts plus the company's own (typed-in) ones."""
+    custom = await session.scalars(
+        select(m.KpiDefinition).where(m.KpiDefinition.business_id == company.id).order_by(m.KpiDefinition.label)
+    )
+    return {
+        **METRICS,
+        **{
+            d.key: Metric(d.label, "Custom", d.unit, d.higher_is_better, False, d.description or "", None)
+            for d in custom
+        },
+    }
+
+
 # ---------- scoring ----------
 def achievement(actual: float | None, target: float, higher_is_better: bool) -> float | None:
     """Share of the target reached (1.0 = on target), capped at CAP. None when there was nothing to measure."""
@@ -485,6 +509,27 @@ def weighted(lines: list[KpiLine]) -> float | None:
     if not total:
         return None
     return round(sum(line.achievement * line.weight for line in measured) / total, 1)  # type: ignore[operator]
+
+
+def _scorecard(employee: m.Employee, month: str, lines: list[KpiLine]) -> Scorecard:
+    score = weighted(lines)
+    measured = sum(line.weight for line in lines if line.achievement is not None)
+    return Scorecard(
+        employee=_ref(employee), month=month, lines=lines, score=score, band=band(score), measured_weight=measured
+    )
+
+
+def _metric(key: str, x: Metric) -> KpiMetric:
+    return KpiMetric(
+        key=key,
+        label=x.label,
+        group=x.group,
+        unit=x.unit,
+        higher_is_better=x.higher_is_better,
+        needs_account=x.needs_account,
+        description=x.description,
+        custom=x.count is None,
+    )
 
 
 def _ref(e: m.Employee) -> EmployeeRef:
@@ -516,14 +561,17 @@ async def scorecards(
             .order_by(m.KpiTarget.weight.desc(), m.KpiTarget.metric)
         )
     )
-    used = {t.metric for t in targets if t.metric in METRICS}
-    actuals = {key: await METRICS[key].count(session, company, employees, p) for key in used}
+    metrics = await company_metrics(session, company)
+    # Count only what someone hasn't typed in by hand.
+    counted = {t.metric for t in targets if t.manual_actual is None and (mt := metrics.get(t.metric)) and mt.count}
+    actuals = {key: await metrics[key].count(session, company, employees, p) for key in counted}  # type: ignore[misc]
     lines: dict[UUID, list[KpiLine]] = {e.id: [] for e in employees}
     for t in targets:
-        metric = METRICS.get(t.metric)
+        metric = metrics.get(t.metric)
         if metric is None:
             continue
-        actual = actuals[t.metric].get(t.employee_id)
+        manual = t.manual_actual is not None
+        actual = float(t.manual_actual) if manual else actuals.get(t.metric, {}).get(t.employee_id)
         lines[t.employee_id].append(
             KpiLine(
                 metric=t.metric,
@@ -533,6 +581,8 @@ async def scorecards(
                 target=float(t.target),
                 weight=t.weight,
                 actual=actual,
+                manual=manual,
+                custom=metric.count is None,
                 achievement=None
                 if (a := achievement(actual, float(t.target), metric.higher_is_better)) is None
                 else round(a * 100, 1),
@@ -608,20 +658,123 @@ class PerformanceController(Controller):
     tags = ["HR"]
 
     @get("/metrics", operation_id="ListKpiMetrics")
-    async def list_metrics(self) -> list[KpiMetric]:
-        """The KPIs the system can count."""
-        return [
-            KpiMetric(
-                key=key,
-                label=x.label,
-                group=x.group,
-                unit=x.unit,
-                higher_is_better=x.higher_is_better,
-                needs_account=x.needs_account,
-                description=x.description,
+    async def list_metrics(
+        self,
+        db_session: NamedDependency[AsyncSession],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+    ) -> list[KpiMetric]:
+        """The KPIs the system can count, then the company's own (group "Custom")."""
+        return [_metric(key, x) for key, x in (await company_metrics(db_session, company)).items()]
+
+    @post("/metrics", operation_id="CreateKpiMetric", guards=[can_approve], status_code=201)
+    async def create_metric(
+        self,
+        db_session: NamedDependency[AsyncSession],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        data: JSONBody[KpiMetricInput],
+    ) -> KpiMetric:
+        """A new KPI of the company's own (Super Admin and Manager). Its actuals are typed in each month."""
+        _require_super_admin_or_manager(current_user, company)
+        await self._check_label(db_session, company, data.label)
+        row = m.KpiDefinition(
+            business_id=company.id,
+            key=f"{CUSTOM_PREFIX}{uuid4().hex[:10]}",
+            label=data.label.strip(),
+            unit=data.unit,
+            higher_is_better=data.higher_is_better,
+            description=(data.description or "").strip() or None,
+        )
+        db_session.add(row)
+        await db_session.flush()
+        return _metric(row.key, (await company_metrics(db_session, company))[row.key])
+
+    @put("/metrics/{key:str}", operation_id="UpdateKpiMetric", guards=[can_approve])
+    async def update_metric(
+        self,
+        db_session: NamedDependency[AsyncSession],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        key: FromPath[str],
+        data: JSONBody[KpiMetricInput],
+    ) -> KpiMetric:
+        """Edit one of the company's own KPIs (the system's KPIs can't be changed)."""
+        _require_super_admin_or_manager(current_user, company)
+        row = await self._custom(db_session, company, key)
+        await self._check_label(db_session, company, data.label, own=row.id)
+        row.label, row.unit, row.higher_is_better = data.label.strip(), data.unit, data.higher_is_better
+        row.description = (data.description or "").strip() or None
+        await db_session.flush()
+        return _metric(row.key, (await company_metrics(db_session, company))[row.key])
+
+    @delete("/metrics/{key:str}", operation_id="DeleteKpiMetric", guards=[can_approve])
+    async def delete_metric(
+        self,
+        db_session: NamedDependency[AsyncSession],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        key: FromPath[str],
+    ) -> None:
+        """Only while no employee has it as a target (past scorecards keep their history)."""
+        _require_super_admin_or_manager(current_user, company)
+        row = await self._custom(db_session, company, key)
+        used = await db_session.scalar(select(func.count()).where(m.KpiTarget.metric == row.key)) or 0
+        if used:
+            raise ApplicationClientError(
+                f"{row.label} is a target for {used} employee-month(s). Remove it from those targets first."
             )
-            for key, x in METRICS.items()
-        ]
+        await db_session.delete(row)
+
+    async def _custom(self, session: AsyncSession, company: m.Business, key: str) -> m.KpiDefinition:
+        row = await session.scalar(
+            select(m.KpiDefinition).where(m.KpiDefinition.business_id == company.id, m.KpiDefinition.key == key)
+        )
+        if row is None:
+            raise NotFoundException(detail="Only the company's own KPIs can be changed")
+        return row
+
+    async def _check_label(
+        self, session: AsyncSession, company: m.Business, label: str, own: UUID | None = None
+    ) -> None:
+        name = label.strip().lower()
+        if any(x.label.lower() == name for x in METRICS.values()) or await session.scalar(
+            select(m.KpiDefinition.id).where(
+                m.KpiDefinition.business_id == company.id,
+                func.lower(m.KpiDefinition.label) == name,
+                m.KpiDefinition.id != own if own else True,
+            )
+        ):
+            raise ApplicationClientError(f"There is already a KPI called {label.strip()}")
+
+    @put("/actuals/{employee_id:uuid}", operation_id="SetKpiActual", guards=[can_approve])
+    async def set_actual(
+        self,
+        db_session: NamedDependency[AsyncSession],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        employee_id: FromPath[UUID],
+        month: FromQuery[Month],
+        data: JSONBody[KpiActualInput],
+    ) -> Scorecard:
+        """Type in the actual for one of the employee's KPIs that month (Super Admin and Manager), or send none to
+        go back to the system's count."""
+        _require_super_admin_or_manager(current_user, company)
+        employee = await _employee(db_session, company, employee_id)
+        target = await db_session.scalar(
+            select(m.KpiTarget).where(
+                m.KpiTarget.employee_id == employee.id,
+                m.KpiTarget.period_month == _month(month)[0],
+                m.KpiTarget.metric == data.metric,
+            )
+        )
+        if target is None:
+            raise ApplicationClientError("Set this KPI as a target for the month first")
+        target.manual_actual = None if data.actual is None else Decimal(str(data.actual))
+        target.manual_by_id = None if data.actual is None else current_user.id
+        await db_session.flush()
+        lines = (await scorecards(db_session, company, [employee], month))[employee.id]
+        return _scorecard(employee, month, lines)
 
     @get("/scorecards", operation_id="ListScorecards")
     async def list_scorecards(
@@ -659,8 +812,7 @@ class PerformanceController(Controller):
             raise NotFoundException(detail="Employee not found")
         employee = await _employee(db_session, company, employee_id)
         lines = (await scorecards(db_session, company, [employee], month))[employee.id]
-        score = weighted(lines)
-        return Scorecard(employee=_ref(employee), month=month, lines=lines, score=score, band=band(score))
+        return _scorecard(employee, month, lines)
 
     @get("/trend", operation_id="GetScoreTrend")
     async def score_trend(
@@ -713,16 +865,20 @@ class PerformanceController(Controller):
         """Replace the employee's KPIs for the month. Weights must add up to 100 (or send none to clear)."""
         employee = await _employee(db_session, company, employee_id)
         keys = [t.metric for t in data.targets]
-        if unknown := [k for k in keys if k not in METRICS]:
+        metrics = await company_metrics(db_session, company)
+        if unknown := [k for k in keys if k not in metrics]:
             raise ApplicationClientError(f"Unknown KPI: {', '.join(unknown)}")
         if len(set(keys)) != len(keys):
             raise ApplicationClientError("Each KPI can be used once a month")
         if data.targets and sum(t.weight for t in data.targets) != 100:  # noqa: PLR2004
             raise ApplicationClientError("The weights must add up to 100%")
         first = _month(month)[0]
+        # Typed-in actuals stay with their KPI when the targets are saved again.
+        manual: dict[str, tuple[Decimal | None, UUID | None]] = {}
         for old in await db_session.scalars(
             select(m.KpiTarget).where(m.KpiTarget.employee_id == employee.id, m.KpiTarget.period_month == first)
         ):
+            manual[old.metric] = (old.manual_actual, old.manual_by_id)
             await db_session.delete(old)
         await db_session.flush()
         db_session.add_all(
@@ -734,13 +890,14 @@ class PerformanceController(Controller):
                 target=Decimal(str(t.target)),
                 weight=t.weight,
                 set_by_id=current_user.id,
+                manual_actual=manual.get(t.metric, (None, None))[0],
+                manual_by_id=manual.get(t.metric, (None, None))[1],
             )
             for t in data.targets
         )
         await db_session.flush()
         lines = (await scorecards(db_session, company, [employee], month))[employee.id]
-        score = weighted(lines)
-        return Scorecard(employee=_ref(employee), month=month, lines=lines, score=score, band=band(score))
+        return _scorecard(employee, month, lines)
 
     @post("/targets/copy", operation_id="CopyKpiTargets", guards=[can_approve], status_code=200)
     async def copy_targets(
@@ -871,7 +1028,7 @@ class PerformanceController(Controller):
             employee,
             quarter,
             history=own is None,
-            editor=own is None and can_edit_submitted(current_user, company),
+            editor=own is None and super_admin_or_manager(current_user, company),
         )
 
     @put("/reviews/{employee_id:uuid}", operation_id="SaveReview", guards=[can_approve])
@@ -893,7 +1050,7 @@ class PerformanceController(Controller):
             raise ApplicationClientError(f"Unknown competency: {', '.join(unknown)}")
         review = await self._review(db_session, company, employee, quarter)
         if review is not None and review.submitted_at is not None:
-            if not can_edit_submitted(current_user, company):
+            if not super_admin_or_manager(current_user, company):
                 raise PermissionDeniedException(detail="Only Super Admin and Manager can edit a submitted review")
             if missing := [c for c in COMPETENCIES if c not in data.ratings]:
                 raise ApplicationClientError(f"Rate every competency: {', '.join(missing)}")
@@ -910,7 +1067,7 @@ class PerformanceController(Controller):
         review.reviewer_id, review.reviewer = current_user.id, current_user
         await db_session.flush()
         return await self._detail(
-            db_session, company, employee, quarter, editor=can_edit_submitted(current_user, company)
+            db_session, company, employee, quarter, editor=super_admin_or_manager(current_user, company)
         )
 
     @post("/reviews/{employee_id:uuid}/submit", operation_id="SubmitReview", guards=[can_approve], status_code=200)
@@ -933,7 +1090,7 @@ class PerformanceController(Controller):
             raise ApplicationClientError(f"Rate every competency first: {', '.join(missing)}")
         await _submit(db_session, company, employee, quarter, review, current_user, edited=False)
         return await self._detail(
-            db_session, company, employee, quarter, editor=can_edit_submitted(current_user, company)
+            db_session, company, employee, quarter, editor=super_admin_or_manager(current_user, company)
         )
 
 

@@ -26,6 +26,7 @@ from sqlalchemy import func, select
 from app.db import models as m
 from app.domain.accounts.members import add_member
 from app.domain.crm import history
+from app.domain.organization.setup import DEFAULT_MEMBER_ROLE
 from app.lib.exceptions import ApplicationClientError
 from app.lib.schema import CamelizedBaseStruct
 
@@ -45,7 +46,8 @@ STAGE_MAP = {
 DEFAULT_STAGE = "New"
 ODOO_TIMEZONE = ZoneInfo("Asia/Yangon")
 """Odoo exports "Created on" in the exporting user's local time."""
-SALES_ROLE = "Staff"
+SALES_ROLE = DEFAULT_MEMBER_ROLE
+"""Role of salespeople the import adds (Marketing)."""
 WON_STAGES = {"won", "closed won"}
 
 # Field → accepted header names (lower case).

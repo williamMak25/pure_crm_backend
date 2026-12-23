@@ -20,7 +20,7 @@ EVERY_DAY = [1, 2, 3, 4, 5, 6, 7]
 
 
 async def _staff_employee(client: AsyncTestClient[Litestar], **body: object) -> tuple[dict, tuple[str, str]]:
-    """An employee with a new Staff login (HR's "Create new login")."""
+    """An employee with a new Marketing login (HR's "Create new login")."""
     email = f"{unique('chk').replace(' ', '.').lower()}@test.local"
     employee = (await client.post("/api/hr/employees", json={"name": unique("Checker"), "email": email, **body})).json()
     created = (await client.post(f"/api/hr/employees/{employee['id']}/login")).json()

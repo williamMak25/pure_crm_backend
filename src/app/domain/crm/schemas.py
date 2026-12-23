@@ -97,6 +97,23 @@ class ContactUpdate(CamelizedBaseStruct, omit_defaults=True):
     notes: str | None | msgspec.UnsetType = msgspec.UNSET
 
 
+class ContactUsage(CamelizedBaseStruct):
+    """What deleting a contact would remove, or what stops it (shown in the delete warning)."""
+
+    cards: list[SearchHit]
+    """Pipeline cards: deleted with the contact, with their notes and activities."""
+    notes: int
+    activities: int
+    people: int
+    """Parents / emergency contacts (deleted)."""
+    files: int
+    quotations: int
+    sales_orders: int
+    invoices: int
+    """Sales records keep the contact: while there are any, it can't be deleted."""
+    can_delete: bool
+
+
 RELATIONS = ("Father", "Mother", "Guardian", "Sibling", "Spouse", "Other")
 """How a parent / emergency contact is related to the student."""
 Relation = Annotated[str, msgspec.Meta(min_length=1, max_length=30)]
@@ -702,7 +719,7 @@ class CrmPerson(UserSummary):
 
 
 class SalespersonCreate(CamelizedBaseStruct):
-    """ "New sales person": just a name. They join the company (Staff role) without sign-in."""
+    """ "New sales person": just a name. They join the company (Marketing role) without sign-in."""
 
     name: Name
 

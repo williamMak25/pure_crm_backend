@@ -23,6 +23,7 @@ from app.db import models as m
 from app.domain.accounts.deps import provide_refresh_token_service, provide_roles_service, provide_users_service
 from app.domain.accounts.guards import requires_company_super_admin, requires_permission, requires_superuser
 from app.domain.accounts.services import RefreshTokenService, RoleService, UserService
+from app.domain.accounts.welcome import Sender, email_sign_in
 from app.domain.organization.scope import ListQuery, provide_list_query
 from app.domain.organization.setup import setup_company
 from app.domain.settings.schemas import (
@@ -49,7 +50,17 @@ can_update = requires_permission(m.AppModule.SETTINGS, m.PermissionAction.UPDATE
 only_super_admin = requires_company_super_admin
 """User Management and Roles & Permissions are for the company's Super Admin only."""
 
-ROLE_ORDER = ("Super Admin", "Admin", "Manager", "Accountant", "HR", "Staff", "Consultant")
+ROLE_ORDER = (
+    "Super Admin",
+    "Admin",
+    "Manager",
+    "Accountant",
+    "HR",
+    "Marketing",
+    "Content Writer",
+    "Graphic Designer",
+    "Consultant",
+)
 """Order of the role list in Figma "Roles & Permissions"."""
 SESSION_TIMEOUTS = {"15 minutes": 15, "30 minutes": 30, "1 hour": 60, "8 hours": 480}
 PASSWORD_EXPIRY = {"30 days": 30, "60 days": 60, "90 days": 90, "Never": None}
@@ -102,10 +113,13 @@ class SettingsController(Controller):
         self,
         users_service: NamedDependency[UserService],
         roles_service: NamedDependency[RoleService],
+        current_user: NamedDependency[m.User],
         company: NamedDependency[m.Business],
         data: JSONBody[UserCreate],
     ) -> UserWithPassword:
-        """ "Add User": a new account with a temporary password, or an existing account joining this company."""
+        """ "Add User": a new account with a temporary password, or an existing account joining this company.
+        Either way the person is emailed how to sign in."""
+        sender = Sender.of(current_user, company)
         role = await _role(roles_service, company, data.role)
         user = await users_service.get_one_or_none(m.User.email == data.email)
         if user is not None:
@@ -114,8 +128,13 @@ class SettingsController(Controller):
             user.memberships.append(m.Membership(business_id=company.id, role_id=role.id))
             await users_service.update(user)
             user = await _reload(users_service, user.id)
+            sent = await email_sign_in(user, sender, "added")
             return UserWithPassword(
-                user=AppUserDetail.build(user, company), temporary_password=None, existing_account=True
+                user=AppUserDetail.build(user, company),
+                temporary_password=None,
+                existing_account=True,
+                emailed=sent.emailed,
+                email_problem=sent.problem,
             )
 
         password = _temporary_password()
@@ -130,7 +149,13 @@ class SettingsController(Controller):
         user.memberships = [m.Membership(business_id=company.id, role_id=role.id)]
         await users_service.create(user)
         user = await _reload(users_service, user.id)
-        return UserWithPassword(user=AppUserDetail.build(user, company), temporary_password=password)
+        sent = await email_sign_in(user, sender, "new", password)
+        return UserWithPassword(
+            user=AppUserDetail.build(user, company),
+            temporary_password=password,
+            emailed=sent.emailed,
+            email_problem=sent.problem,
+        )
 
     @get("/users/{user_id:uuid}", operation_id="GetUser", guards=[only_super_admin])
     async def get_user(
@@ -218,17 +243,25 @@ class SettingsController(Controller):
         self,
         users_service: NamedDependency[UserService],
         refresh_token_service: NamedDependency[RefreshTokenService],
+        current_user: NamedDependency[m.User],
         company: NamedDependency[m.Business],
         user_id: FromPath[UUID],
     ) -> UserWithPassword:
-        """New temporary password, shown once. The person is signed out everywhere (super admins only)."""
+        """New temporary password, emailed and shown once. The person is signed out everywhere (super admins)."""
+        sender = Sender.of(current_user, company)
         user = await _member(users_service, company, user_id)
         password = _temporary_password()
         user.hashed_password = await crypt.get_password_hash(password)
         await users_service.update(user)
         user = await _reload(users_service, user.id)
         await refresh_token_service.revoke_user_tokens(user.id)
-        return UserWithPassword(user=AppUserDetail.build(user, company), temporary_password=password)
+        sent = await email_sign_in(user, sender, "reset", password)
+        return UserWithPassword(
+            user=AppUserDetail.build(user, company),
+            temporary_password=password,
+            emailed=sent.emailed,
+            email_problem=sent.problem,
+        )
 
     # ---------- roles ----------
     @get("/roles", operation_id="ListRoles", guards=[only_super_admin])
@@ -372,7 +405,7 @@ class SettingsController(Controller):
             raise ApplicationClientError("You can't delete the last company")
         if records := await _company_records(session, target.id):
             raise ApplicationConflictError(f"{target.name} still has {records}. Move or delete them first.")
-        for model in (m.PipelineStage, m.LeaveType, m.DocumentSequence, m.Role):
+        for model in (m.PipelineStage, m.LeaveType, m.KpiDefinition, m.DocumentSequence, m.Role):
             await session.execute(sql_delete(model).where(model.business_id == target.id))
         await session.delete(target)
 

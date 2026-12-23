@@ -23,7 +23,7 @@ async def test_only_super_admin_manages_users_and_roles(client: AsyncTestClient[
     await login(client, ADMIN)
     email = f"{unique('del').replace(' ', '.').lower()}@test.local"
     created = (
-        await client.post("/api/settings/users", json={"name": "To Delete", "email": email, "role": "Staff"})
+        await client.post("/api/settings/users", json={"name": "To Delete", "email": email, "role": "Marketing"})
     ).json()
     user_id = created["user"]["id"]
     assert (await client.delete(f"/api/settings/users/{user_id}")).status_code == 204
@@ -45,7 +45,7 @@ async def test_employee_requests_own_leave(client: AsyncTestClient[Litestar]) ->
     use_company(client, "PURE Education")
     email = f"{unique('leave').replace(' ', '.').lower()}@test.local"
     added = (
-        await client.post("/api/settings/users", json={"name": "Leave Taker", "email": email, "role": "Staff"})
+        await client.post("/api/settings/users", json={"name": "Leave Taker", "email": email, "role": "Marketing"})
     ).json()
     mine = (await client.post("/api/hr/employees", json={"name": unique("Own"), "userId": added["user"]["id"]})).json()
     other = (await client.post("/api/hr/employees", json={"name": unique("Else")})).json()

@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from datetime import date as dt_date
 from decimal import Decimal
 from typing import Annotated, Any
+from urllib.parse import quote
 from uuid import UUID
 
 from advanced_alchemy.filters import LimitOffset, OrderBy
@@ -18,9 +19,10 @@ from litestar.exceptions import ClientException, NotFoundException
 from litestar.params import Body, FromPath, FromQuery, JSONBody, QueryParameter
 from litestar.status_codes import HTTP_409_CONFLICT
 from sqlalchemy import String, cast, exists, func, or_, select
+from sqlalchemy import delete as sql_delete
 
 from app.db import models as m
-from app.domain.accounts.guards import requires_company_super_admin, requires_permission
+from app.domain.accounts.guards import is_company_super_admin, requires_company_super_admin, requires_permission
 from app.domain.accounts.members import add_member, has_placeholder_email
 from app.domain.accounts.schemas import UserSummary
 from app.domain.crm import history, odoo_import
@@ -47,6 +49,7 @@ from app.domain.crm.schemas import (
     ContactProfile,
     ContactProfileUpdate,
     ContactUpdate,
+    ContactUsage,
     CrmPerson,
     Deal,
     DealActivity,
@@ -105,8 +108,9 @@ from app.domain.organization.scope import (
     provide_list_query,
     resolve_user,
 )
+from app.domain.organization.setup import DEFAULT_MEMBER_ROLE
 from app.lib.email import Email, send_email
-from app.lib.exceptions import ApplicationClientError
+from app.lib.exceptions import ApplicationClientError, ApplicationConflictError
 from app.lib.schema import Paginated
 
 can_read = requires_permission(m.AppModule.CRM, m.PermissionAction.READ)
@@ -137,6 +141,65 @@ async def apply_changes(
 
 def page_of[T](items: list[T], total: int, query: ListQuery) -> Paginated[T]:
     return Paginated(items=items, total=total, page=query.page, page_size=query.page_size)
+
+
+async def find_duplicates(
+    session: Any, company: m.Business, name: str, exclude_contact: UUID | None = None
+) -> list[SearchHit]:
+    """Pipeline cards and leads (not yet on the pipeline) whose name matches `name`, ignoring case and spaces."""
+    key = " ".join(name.split()).lower()
+    same = lambda column: func.lower(func.regexp_replace(func.trim(column), r"\s+", " ", "g")) == key  # noqa: E731
+    cards = await session.execute(
+        select(m.Deal.id, m.Deal.name, m.Deal.contact_id, m.PipelineStage.name)
+        .join(m.PipelineStage, m.PipelineStage.id == m.Deal.stage_id)
+        .where(m.Deal.business_id == company.id, same(m.Deal.name))
+        .limit(10)
+    )
+    hits = [
+        SearchHit(kind="deal", id=deal_id, name=deal_name, detail=f"Pipeline · {stage}", deal_id=deal_id)
+        for deal_id, deal_name, contact_id, stage in cards
+        if contact_id is None or contact_id != exclude_contact
+    ]
+    leads = await session.scalars(
+        select(m.Contact)
+        .where(
+            m.Contact.business_id == company.id,
+            m.Contact.kind == m.ContactKind.LEAD,
+            same(m.Contact.name),
+            ~_has_card(),
+            m.Contact.id != exclude_contact if exclude_contact else True,
+        )
+        .limit(10)
+    )
+    hits += [
+        SearchHit(
+            kind="lead", id=c.id, name=c.name, detail=f"Lead · {c.lead_status.value if c.lead_status else 'Open'}"
+        )
+        for c in leads.unique()
+    ]
+    return hits
+
+
+async def alert_duplicates(
+    session: Any, company: m.Business, actor: m.User, name: str, link: str, new_contact: UUID
+) -> None:
+    """Someone added a lead or card whose name already exists: tell the company's Super Admins to review it."""
+    matches = await find_duplicates(session, company, name, exclude_contact=new_contact)
+    if not matches:
+        return
+    where = ", ".join(sorted({m_.detail.split(" · ")[0] for m_ in matches if m_.detail}))
+    for admin in await company_members(session, company.id):
+        if is_company_super_admin(admin, company.id):
+            notify(
+                session,
+                business_id=company.id,
+                user=admin,
+                actor=actor,
+                kind="crm_duplicate",
+                title=f"Possible duplicate: {name}",
+                body=f"{actor.name} added {name}, which already exists ({where}). Open it to check.",
+                link=link,
+            )
 
 
 def _has_card() -> Any:
@@ -245,10 +308,33 @@ class ContactController(Controller):
         company: NamedDependency[m.Business],
         contact_id: FromPath[UUID],
     ) -> None:
+        """Deletes the contact with its pipeline cards (and their notes and activities), parents / emergency
+        contacts and files. Refused while quotations, sales orders or invoices use it. See /usage first."""
         contact = await get_scoped(contacts_service, company, contact_id, in_contact_list())
-        if await contacts_service.repository.session.scalar(select(exists().where(m.Deal.contact_id == contact.id))):
-            raise ApplicationClientError(f"{contact.name} is on the pipeline. Delete their pipeline card first.")
+        session = contacts_service.repository.session
+        usage = await _usage(session, contact)
+        if not usage.can_delete:
+            raise ApplicationConflictError(f"{contact.name} {_blockers(usage)}. Delete or reassign those first.")
+        for deal in await session.scalars(select(m.Deal).where(m.Deal.contact_id == contact.id)):
+            await session.delete(deal)
+        # The stored files' bytes go with the next sweep, once their rows are gone.
+        await session.execute(
+            sql_delete(m.StoredFile).where(m.StoredFile.entity_type == "contact", m.StoredFile.entity_id == contact.id)
+        )
+        await session.flush()
         await contacts_service.delete(contact.id)
+
+    @get("/{contact_id:uuid}/usage", operation_id="GetContactUsage", guards=[can_read])
+    async def contact_usage(
+        self,
+        contacts_service: NamedDependency[ContactService],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        contact_id: FromPath[UUID],
+    ) -> ContactUsage:
+        """What deleting this contact would remove, and whether sales records stop it."""
+        contact = await get_scoped(contacts_service, company, contact_id, in_contact_list())
+        return await _usage(contacts_service.repository.session, contact)
 
     @get("/{contact_id:uuid}/profile", operation_id="GetContactProfile", guards=[can_read])
     async def get_profile(
@@ -294,6 +380,50 @@ class ContactController(Controller):
         )
         await session.flush()
         return await _profile(session, contact)
+
+
+async def _usage(session: Any, contact: m.Contact) -> ContactUsage:
+    async def count(model: Any, *where: Any) -> int:
+        return await session.scalar(select(func.count()).select_from(model).where(*where)) or 0
+
+    cards = list(
+        await session.execute(
+            select(m.Deal.id, m.Deal.name, m.PipelineStage.name)
+            .join(m.PipelineStage, m.PipelineStage.id == m.Deal.stage_id)
+            .where(m.Deal.contact_id == contact.id)
+        )
+    )
+    deal_ids = [deal_id for deal_id, _, _ in cards]
+    quotations = await count(m.Quotation, m.Quotation.contact_id == contact.id)
+    orders = await count(m.SalesOrder, m.SalesOrder.contact_id == contact.id)
+    invoices = await count(m.Invoice, m.Invoice.contact_id == contact.id)
+    return ContactUsage(
+        cards=[
+            SearchHit(kind="deal", id=deal_id, name=name, detail=f"Pipeline · {stage}", deal_id=deal_id)
+            for deal_id, name, stage in cards
+        ],
+        notes=await count(m.DealMessage, m.DealMessage.deal_id.in_(deal_ids)) if deal_ids else 0,
+        activities=await count(m.DealActivity, m.DealActivity.deal_id.in_(deal_ids)) if deal_ids else 0,
+        people=await count(m.ContactPerson, m.ContactPerson.contact_id == contact.id),
+        files=await count(m.StoredFile, m.StoredFile.entity_type == "contact", m.StoredFile.entity_id == contact.id),
+        quotations=quotations,
+        sales_orders=orders,
+        invoices=invoices,
+        can_delete=not (quotations or orders or invoices),
+    )
+
+
+def _blockers(usage: ContactUsage) -> str:
+    parts = [
+        f"{n} {label}{'' if n == 1 else 's'}"
+        for n, label in (
+            (usage.quotations, "quotation"),
+            (usage.sales_orders, "sales order"),
+            (usage.invoices, "invoice"),
+        )
+        if n
+    ]
+    return "is on " + ", ".join(parts)
 
 
 async def _profile(session: Any, contact: m.Contact) -> ContactProfile:
@@ -435,6 +565,7 @@ class LeadController(Controller):
         deal = None
         if data.status == m.LeadStatus.QUALIFIED:
             deal = await _send_to_pipeline(lead, company, current_user, deals_service, stages_service)
+        await alert_duplicates(session, company, current_user, lead.name, f"/crm/leads?q={quote(lead.name)}", lead.id)
         return Lead.from_model(lead, deal)
 
     @get("/{lead_id:uuid}", operation_id="GetLead", guards=[can_read])
@@ -584,7 +715,7 @@ class UniversityController(Controller):
         await apply_changes(university, data.to_dict(), universities_service)
         return University.from_model(await universities_service.update(university))
 
-    @delete("/{university_id:uuid}", operation_id="DeleteUniversity", guards=[can_delete])
+    @delete("/{university_id:uuid}", operation_id="DeleteUniversity", guards=[can_delete, requires_company_super_admin])
     async def delete_university(
         self,
         universities_service: NamedDependency[UniversityService],
@@ -676,7 +807,7 @@ class ConsultantController(Controller):
         await _sync_consultant_member(consultants_service.repository.session, company, consultant, changes)
         return Consultant.from_model(await consultants_service.update(consultant))
 
-    @delete("/{consultant_id:uuid}", operation_id="DeleteConsultant", guards=[can_delete])
+    @delete("/{consultant_id:uuid}", operation_id="DeleteConsultant", guards=[can_delete, requires_company_super_admin])
     async def delete_consultant(
         self,
         consultants_service: NamedDependency[ConsultantService],
@@ -738,7 +869,7 @@ class PipelineController(Controller):
         company: NamedDependency[m.Business],
         data: JSONBody[SalespersonCreate],
     ) -> CrmPerson:
-        """ "New sales person": a member (Staff role) known by name only, who can't sign in.
+        """ "New sales person": a member (Marketing role) known by name only, who can't sign in.
         Give them an account later in Settings → Users."""
         name = data.name.strip()
         if not name:
@@ -1072,6 +1203,10 @@ class PipelineController(Controller):
         await _set_priority_universities(session, contact, data.to_dict(), stage.business_id)
         deal = await deals_service.create(deal)
         history.record_created(session, deal, current_user, f"Added to {stage.name}")
+        if not data.contact_id:
+            await alert_duplicates(
+                session, company, current_user, deal.name, f"/crm/pipeline?deal={deal.id}", contact.id
+            )
         await session.flush()
         return Deal.from_model(deal)
 
@@ -1264,6 +1399,17 @@ class PipelineController(Controller):
             due_today=[f for f in items if f.due_date == today],
             upcoming=[f for f in items if f.due_date > today],
         )
+
+    @get("/duplicates", operation_id="FindCrmDuplicates", guards=[can_read])
+    async def duplicates(
+        self,
+        deals_service: NamedDependency[DealService],
+        current_user: NamedDependency[m.User],
+        company: NamedDependency[m.Business],
+        name: Annotated[str, QueryParameter(min_length=1, max_length=200)],
+    ) -> list[SearchHit]:
+        """Leads and pipeline cards with exactly this name (case and spaces aside), checked before adding one."""
+        return await find_duplicates(deals_service.repository.session, company, name)
 
     @get("/search", operation_id="SearchCrm", guards=[can_read])
     async def search(
@@ -1528,8 +1674,8 @@ async def _check_stage_name(
 
 
 CONSULTANT_ROLE = "Consultant"
-SALES_ROLE = "Staff"
-"""Role given to a "New sales person"."""
+SALES_ROLE = DEFAULT_MEMBER_ROLE
+"""Role given to a "New sales person" (Marketing)."""
 WON_STAGES = ("won", "win")
 """A stage with one of these names is where Won cards go."""
 FOLLOW_UP_LABELS = {"overdue": "Overdue", "today": "Today", "upcoming": "Upcoming", NONE: "No follow-up date"}

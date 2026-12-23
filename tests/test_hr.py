@@ -312,9 +312,9 @@ async def test_create_login_for_employee(client: AsyncTestClient[Litestar]) -> N
     assert body["employee"]["account"] == email
     assert (await client.post(f"/api/hr/employees/{employee['id']}/login")).status_code == 409
 
-    # The new login signs in as Staff and sees only their own HR records.
+    # The new login signs in as Marketing and sees only their own HR records.
     member = next(u for u in (await client.get("/api/settings/users", params={"search": email})).json()["items"])
-    assert member["role"] == "Staff"
+    assert member["role"] == "Marketing"
     await login(client, (email, body["temporaryPassword"]))
     use_company(client, "GPM")
     mine = (await client.get("/api/hr/employees")).json()["items"]
@@ -331,7 +331,7 @@ async def test_create_login_for_employee(client: AsyncTestClient[Litestar]) -> N
 
 
 async def test_create_login_with_a_role(client: AsyncTestClient[Litestar]) -> None:
-    """ "Create a new login" can pick the role; other than Staff that needs User Management rights."""
+    """ "Create a new login" can pick the role; other than Marketing that needs User Management rights."""
     await login(client, ADMIN)
     roles = {r["name"]: r["id"] for r in (await client.get("/api/settings/roles")).json()}
     email = f"{unique('acct').replace(' ', '.').lower()}@test.local"
@@ -342,9 +342,9 @@ async def test_create_login_with_a_role(client: AsyncTestClient[Litestar]) -> No
     assert member["role"] == "Accountant"
     await client.post("/api/auth/logout")
 
-    await login(client, MANAGER)  # HR create, Setting read-only: Staff only
+    await login(client, MANAGER)  # HR create, Setting read-only: Marketing only
     other = await _employee(client, email=f"m{email}")
     denied = await client.post(f"/api/hr/employees/{other['id']}/login", json={"roleId": roles["Accountant"]})
     assert denied.status_code == 403
-    staff = await client.post(f"/api/hr/employees/{other['id']}/login", json={"roleId": roles["Staff"]})
+    staff = await client.post(f"/api/hr/employees/{other['id']}/login", json={"roleId": roles["Marketing"]})
     assert staff.status_code == 200
